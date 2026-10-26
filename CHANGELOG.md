@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.4
+
+The manifest lists the pre_tool_call hook that a device command already registers. Hermes shows that one approve line. Listing devices and the watch still return nothing from the hook.
+
+## 0.1.3
+
+The first request is `hermes switchbot-control devices` after install. It lists the account, asks for no approval, and sends no command.
+
+`on` is turnOn, and so are the Japanese aliases つけて and 点灯. `off` is turnOff, and so are 消して and 消灯. The approval and the POST use that whitelist command. 開けて is still refused, and the reply names turnOn. One command is still one approval. <!-- ja-alias -->
+
+A missing token names the install step and says to call `switchbot_devices` with no arguments. No API call is made.
+
+The skill maps these asks, 機器を一覧して, 電気をつけて, and 温度は？ to those tools, and tells tool_search to use English. <!-- ja-alias -->
+
 ## 0.1.2
 
 Scheduling to telegram (and the other chat platforms) works again on Hermes main, which no longer lists those names in `_KNOWN_DELIVERY_PLATFORMS` until plugins are discovered. Hermes v0.22.2 was not affected.

@@ -1,15 +1,18 @@
 name: switchbot-control
-version: 0.1.2
+version: 0.1.4
 manifest_version: 2
-requires_hermes: ">=0.21.4"
+requires_hermes: ">=0.21.6"
 description: >-
   Built on the SwitchBot OpenAPI v1.1. Lists devices and infrared remotes,
   reads a device status, and sends only a fixed list of commands after
-  Hermes approval. Lock, unlock, deadbolt, and lock, keypad, garage, or door
+  one pre_tool_call approve line. Hermes shows it. yolo and approvals off
+  skip the prompt. cron, single-query, and unattended sessions default to
+  deny. Lock, unlock, deadbolt, and lock, keypad, garage, or door
   device types stay off unless safety_devices is enabled. A cron watch reports
   meter thresholds, contact changes, and the plain Plug power field.
   It does not report Plug Mini on or off, and it does not send commands.
   This plugin does not use Home Assistant or BLE.
+  The first call is switchbot_devices with no arguments. It lists the account and does not send a command.
 author: TakeshiTGAL
 license: MIT
 homepage: https://github.com/TakeshiTGAL/hermes-plugin-switchbot-control
@@ -18,6 +21,8 @@ provides_tools:
   - switchbot_devices
   - switchbot_command
   - switchbot_watch
+provides_hooks:
+  - pre_tool_call
 requires_env:
   - name: SWITCHBOT_TOKEN
     description: "Open token from the SwitchBot app. Sent only as the Authorization header."
@@ -37,8 +42,9 @@ config_schema:
     description: >-
       Off by default. When false, lock, unlock, deadbolt, and any device whose
       type is a lock, keypad, garage, or door are refused before a command is sent.
-      When true, those commands still ask Hermes for approval every time.
-      Each call uses a new approval rule, so a previous always or session choice does not cover the next call.
+      When true, those commands still ask Hermes for approval.
+      Session and always cover only that same device id, command, and parameter.
+      A different plan asks again. Lock and door commands are not a narrower key.
       A tool argument cannot turn this on.
   daily_cap:
     type: int

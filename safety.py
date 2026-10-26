@@ -1,14 +1,14 @@
-"""Fail-closed gate for SwitchBot commands.
+"""The public approval line for one SwitchBot command.
 
-A command is a physical action. Hermes's request_tool_approval returns
-approved without a new prompt when yolo is on, when approvals.mode is off,
-and when an unattended cron mode is approve. Those cases are refused here,
-before any command POST. If a check cannot run, the command is refused.
+Hermes asks the person. yolo, approvals off, cron, and unattended sessions
+are Hermes's gate. This module does not read them.
 """
 from __future__ import annotations
 
-import importlib
-import uuid
+import hashlib
+import json
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -25,68 +25,6 @@ def reason_fits(text: str) -> bool:
     return len(escaped) <= REASON_BUDGET
 
 
-def _load(module: str, name: str) -> tuple[str, Any]:
-    try:
-        mod = importlib.import_module(module)
-    except Exception:
-        return "failed", None
-    if not hasattr(mod, name):
-        return "missing", None
-    try:
-        return "ok", getattr(mod, name)
-    except Exception:
-        return "failed", None
-
-
-def command_block_reason(device_id: str, command: str) -> str | None:
-    cron_status, cron = _load("tools.approval_context", "_is_cron_approval_context")
-    if cron_status != "ok":
-        return "BLOCKED: could not tell whether this is a cron job, so no command was sent."
-    try:
-        if cron():
-            return "BLOCKED: cron cannot send a SwitchBot command. The watch only reports."
-    except Exception:
-        return "BLOCKED: the cron check failed, so no command was sent."
-
-    yolo_status, yolo = _load("tools.approval", "_yolo_active")
-    if yolo_status != "ok":
-        return "BLOCKED: could not read Hermes yolo state, so no command was sent."
-    try:
-        if yolo():
-            return "BLOCKED: Hermes yolo is on, so the approval gate would not ask a person. Turn yolo off and try again."
-    except Exception:
-        return "BLOCKED: the yolo check failed, so no command was sent."
-
-    mode_status, mode = _load("tools.approval_context", "_get_approval_mode")
-    if mode_status != "ok":
-        return "BLOCKED: could not read approvals.mode, so no command was sent."
-    try:
-        if mode() == "off":
-            return "BLOCKED: Hermes approvals are off, so nobody would be asked. Turn approvals on and try again."
-    except Exception:
-        return "BLOCKED: reading approvals.mode failed, so no command was sent."
-
-    for module, name, label in (
-        ("tools.approval_context", "_is_single_query_approval_context", "a single-query session"),
-        ("tools.approval_context", "_is_unattended_platform_approval_context", "an unattended session"),
-    ):
-        status, fn = _load(module, name)
-        if status != "ok":
-            return f"BLOCKED: could not tell whether this is {label}, so no command was sent."
-        try:
-            if fn():
-                return f"BLOCKED: {label} cannot send a SwitchBot command."
-        except Exception:
-            return f"BLOCKED: the check for {label} failed, so no command was sent."
-
-    approval_status, _approval = _load("tools.approval", "request_tool_approval")
-    if approval_status != "ok":
-        return "BLOCKED: Hermes approval could not be loaded, so no command was sent."
-    if not device_id or not command:
-        return "BLOCKED: the command was missing a device or a command name, so nothing was sent."
-    return None
-
-
 def approval_question(device_id: str, command: str, *, device_name: str, device_type: str, parameter: str, effect: str = "") -> str:
     """The question, with the command and parameter unchanged."""
     return (
@@ -97,52 +35,62 @@ def approval_question(device_id: str, command: str, *, device_name: str, device_
     )
 
 
-def request_command_approval(
-    device_id: str,
-    command: str,
-    *,
-    device_name: str,
-    device_type: str,
-    parameter: str,
-    effect: str = "",
-) -> tuple[bool, str]:
-    reason = command_block_reason(device_id, command)
-    if reason:
-        return False, reason
-    status, fn = _load("tools.approval", "request_tool_approval")
-    if status != "ok":
-        return False, "BLOCKED: Hermes approval could not be loaded, so no command was sent."
-    question = approval_question(
-        device_id, command,
-        device_name=device_name, device_type=device_type, parameter=parameter, effect=effect,
+def one_call_rule_key(device_id: str, command: str, parameter: str) -> str:
+    """Hermes stores session and always under this key. The same plan matches; another does not."""
+    body = json.dumps(
+        {"command": command, "device_id": device_id, "parameter": parameter},
+        sort_keys=True,
+        separators=(",", ":"),
     )
-    if not reason_fits(question):
-        return False, (
-            "BLOCKED: the approval question would be cut off, so it was not sent. "
-            "The command text was not shortened."
-        )
-    call_id = uuid.uuid4().hex
-    try:
-        result = fn(
-            "switchbot_command",
-            question,
-            rule_key=f"switchbot_command:{device_id}:{command}:{parameter}:{call_id}",
-        )
-    except Exception:
-        return False, "BLOCKED: the Hermes approval request failed, so no command was sent."
-    if not isinstance(result, dict) or result.get("approved") is not True:
-        message = ""
-        if isinstance(result, dict):
-            message = str(result.get("message") or "")
-        return False, message or "BLOCKED: the SwitchBot command was not approved."
+    return "switchbot_command:" + hashlib.sha256(body.encode()).hexdigest()[:16]
+
+
+_LOCK = threading.Lock()
+_STASH_TTL = 600
+_STASH: dict[tuple, tuple[tuple[str, str, str, str], float]] = {}
+
+
+def _ids(kwargs: dict) -> tuple[str, str]:
+    return (str(kwargs.get("session_id") or ""), str(kwargs.get("task_id") or ""))
+
+
+def _stash_key(payload: dict, ids: tuple[str, str]) -> tuple:
+    fields = {str(key): payload[key] for key in payload}
+    return ("switchbot_command", json.dumps(fields, sort_keys=True, default=str), ids[0], ids[1])
+
+
+def clear_stash(ids: tuple[str, str]) -> None:
+    """Drop previews for this session and task. Other rooms stay until they are answered."""
+    with _LOCK:
+        for key in [k for k in _STASH if k[2:] == ids]:
+            del _STASH[key]
+
+
+def remember_command(payload: dict, ids: tuple[str, str], plan: tuple[str, str, str, str]) -> None:
+    with _LOCK:
+        _STASH[_stash_key(payload, ids)] = (plan, time.monotonic())
+
+
+def take_command(payload: dict, ids: tuple[str, str], plan: tuple[str, str, str, str]) -> tuple[bool, str]:
+    """Pop this call's plan. Missing, stale, or different means do not post."""
+    with _LOCK:
+        found = _STASH.pop(_stash_key(payload, ids), None)
+    if found is None:
+        return False, "BLOCKED: the SwitchBot command was not approved. Nothing was sent."
+    stored, made = found
+    if time.monotonic() - made > _STASH_TTL:
+        return False, "BLOCKED: the approval is too old. Nothing was sent."
+    if stored != plan:
+        return False, "The target changed after the preview. Nothing was sent."
     return True, ""
 
 
 def plugin_data_dir() -> Path:
-    status, fn = _load("plugins.plugin_storage", "plugin_data_dir")
-    if status != "ok":
-        raise RuntimeError("plugin_data_dir is not available")
-    path = fn(PLUGIN_NAME)
+    try:
+        from plugins.plugin_storage import plugin_data_dir as read_dir
+    except Exception as exc:
+        raise RuntimeError("plugin_data_dir is not available") from exc
+    path = read_dir(PLUGIN_NAME)
     if not isinstance(path, Path):
         path = Path(path)
     return path

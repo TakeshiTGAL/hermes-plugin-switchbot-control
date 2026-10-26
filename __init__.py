@@ -9,9 +9,13 @@ def register(ctx) -> None:
         from .service import (
             DEFAULT_SCHEDULE,
             TOOLSET,
+            bind_cron_reader,
+            bind_deps_getter,
             command,
+            remember_profile_name,
             deps_from_config,
             devices,
+            on_pre_tool_call,
             schedule,
             slash_schedule_args,
             unschedule,
@@ -21,14 +25,24 @@ def register(ctx) -> None:
         from service import (
             DEFAULT_SCHEDULE,
             TOOLSET,
+            bind_cron_reader,
+            bind_deps_getter,
             command,
+            remember_profile_name,
             deps_from_config,
             devices,
+            on_pre_tool_call,
             schedule,
             slash_schedule_args,
             unschedule,
             watch,
         )
+
+    try:
+        reported = ctx.profile_name
+    except Exception:
+        reported = None
+    remember_profile_name(reported)
 
     def _deps():
         from agent.secret_scope import get_secret
@@ -42,8 +56,8 @@ def register(ctx) -> None:
     def _devices(args, **_kwargs):
         return devices(_deps(), args or {})
 
-    def _command(args, **_kwargs):
-        return command(_deps(), args or {})
+    def _command(args, **kwargs):
+        return command(_deps(), args or {}, **kwargs)
 
     def _watch(args, **_kwargs):
         if __package__:
@@ -79,7 +93,10 @@ def register(ctx) -> None:
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "device_id": {"type": "string", "description": "Optional device id from the account list."},
+                    "device_id": {
+                        "type": "string",
+                        "description": "Optional. Omit it to list the account. A status read uses an id from that list, for example BOT1.",
+                    },
                 },
             },
         },
@@ -93,20 +110,26 @@ def register(ctx) -> None:
             "name": "switchbot_command",
             "description": (
                 "SwitchBot: send one command to a named device. "
-                "Send one whitelisted SwitchBot command. Each call asks Hermes for approval with a new rule, so a previous always or session choice does not cover the next call. "
+                "Send one whitelisted SwitchBot command. Hermes shows one pre_tool_call line and asks before the POST. "
+                "always applies only to this same device id, command, and parameter. The device name and the device type are not part of that key. "
                 "lock, unlock, and deadbolt, and lock, keypad, garage, or door device types, "
                 "are refused unless safety_devices is enabled, and still ask for approval. "
-                "Does nothing from cron, yolo, approvals off, a single-query session, an unattended session, "
-                "or when an approval helper is missing, renamed, or raises. "
+                "Hermes yolo and approvals off skip that prompt. "
+                "Cron, single-query, and unattended follow Hermes and default to deny. "
+                "A plugins.isolation host process refuses the move. "
                 "The API accepted the command only when the response is HTTP 200, statusCode 100, and message success. "
                 "That does not mean the device was observed to move. "
-                "Control a smart home device: turn a light or a plug on or off, turn an air conditioner off, or open the curtains."
+                "Control a smart home device: turn a light or a plug on or off, turn an air conditioner off, or open the curtains. "
+                "The words on and つけて are turnOn. off and 消して are turnOff. 開けて is refused; a curtain uses turnOn to open."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "device_id": {"type": "string"},
-                    "command": {"type": "string"},
+                    "device_id": {"type": "string", "description": "Device id from switchbot_devices, for example BOT1."},
+                    "command": {
+                        "type": "string",
+                        "description": "turnOn, turnOff, or press. on and つけて mean turnOn. off and 消して mean turnOff.",
+                    },
                     "parameter": {
                         "type": "string",
                         "description": (
@@ -218,12 +241,17 @@ def register(ctx) -> None:
             Path(__file__).resolve().parent / "skills" / "switchbot-devices" / "SKILL.md",
             description=(
                 "SwitchBot devices, meters, and commands. "
-                "Before web_search, use tool_search to find the SwitchBot tools and tool_call to run them."
+                "Before web_search, use tool_search in English to find the SwitchBot tools and tool_call to run them."
             ),
         )
     except Exception:
         import logging
         logging.getLogger(__name__).warning("switchbot skill was not registered", exc_info=True)
+
+    bind_deps_getter(_deps)
+    if hasattr(ctx, "current_cron_execution"):
+        bind_cron_reader(ctx.current_cron_execution)
+    ctx.register_hook("pre_tool_call", on_pre_tool_call)
 
 
 __all__ = ["register"]

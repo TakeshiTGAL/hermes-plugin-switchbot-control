@@ -50,6 +50,29 @@ def test_extra_argument_is_refused_without_the_name(tmp_path):
     assert router.calls == []
 
 
+def test_plain_words_are_one_whitelist_command(tmp_path):
+    router, plugin = _curtain(tmp_path)
+    seen = []
+    plugin.approver = lambda device, cmd: seen.append((device, cmd)) or (True, "")
+    for word, sent in (("on", "turnOn"), ("つけて", "turnOn"), ("消して", "turnOff")):
+        router.calls.clear()
+        seen.clear()
+        out = json.loads(command(plugin, {"device_id": "BOT1", "command": word}))
+        assert out["ok"] is True, word
+        assert seen == [("BOT1", sent)]
+        posted = [call for call in router.calls if call["method"] == "POST"]
+        assert len(posted) == 1
+        assert json.loads(posted[0]["body"].decode())["command"] == sent
+
+
+def test_open_in_japanese_is_not_sent(tmp_path):
+    router, plugin = _curtain(tmp_path)
+    out = json.loads(command(plugin, {"device_id": "CUR1", "command": "開けて"}))
+    assert out["ok"] is False
+    assert "command turnOn" in out["message"]
+    assert not any(call["method"] == "POST" for call in router.calls)
+
+
 def test_missing_command_names_an_example(tmp_path):
     router, plugin = _curtain(tmp_path)
     out = json.loads(command(plugin, {"device_id": "LAMP9"}))

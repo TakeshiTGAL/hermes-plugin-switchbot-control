@@ -29,7 +29,15 @@ if __package__:
         schedule_refusal,
         watch_kind,
     )
-    from .safety import command_block_reason, plugin_data_dir, request_command_approval
+    from .safety import (
+        approval_question,
+        clear_stash,
+        one_call_rule_key,
+        plugin_data_dir,
+        reason_fits,
+        remember_command,
+        take_command,
+    )
 else:
     from client import ApiError, SwitchBot, redact
     from policy import (
@@ -49,7 +57,15 @@ else:
         schedule_refusal,
         watch_kind,
     )
-    from safety import command_block_reason, plugin_data_dir, request_command_approval
+    from safety import (
+        approval_question,
+        clear_stash,
+        one_call_rule_key,
+        plugin_data_dir,
+        reason_fits,
+        remember_command,
+        take_command,
+    )
 
 TOOLSET = "switchbot_control"
 JOB_NAME = "switchbot-control"
@@ -65,30 +81,28 @@ FAILURE_REMIND_SECONDS = 24 * 3600
 _PROFILE_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
 
-def _profile_name() -> str:
-    """Active Hermes profile.
+_REMEMBERED_PROFILE: str | None = None
 
-    ``default`` when unset or ``~/.hermes``. A home shaped as ``<root>/profiles/<name>``
-    uses that directory name even when the root is not ``~/.hermes`` (``hermes -p``
-    only rewrites ``HERMES_HOME``). Any other home is ``custom``.
+
+def remember_profile_name(reported: Any) -> None:
+    """Store the public ctx.profile_name. An unusable value is forgotten.
+
+    ``HERMES_PROFILE``, ``HERMES_HOME``, and a directory named custom are not read.
     """
-    for key in ("HERMES_PROFILE_NAME", "HERMES_PROFILE"):
-        value = os.environ.get(key, "").strip()
-        if value and set(value) <= _PROFILE_CHARS:
-            return value
-    home = os.environ.get("HERMES_HOME", "").strip()
-    if not home:
+    global _REMEMBERED_PROFILE
+    if isinstance(reported, str):
+        name = reported.strip()
+        if name and len(name) <= 64 and set(name) <= _PROFILE_CHARS and not name.startswith("."):
+            _REMEMBERED_PROFILE = name
+            return
+    _REMEMBERED_PROFILE = None
+
+
+def _profile_name() -> str:
+    """Printed profile. default when register did not capture a usable name."""
+    if not _REMEMBERED_PROFILE:
         return "default"
-    try:
-        path = Path(home).expanduser().resolve()
-        default_home = (Path.home() / ".hermes").resolve()
-    except OSError:
-        return "default"
-    if path == default_home:
-        return "default"
-    if path.parent.name == "profiles" and set(path.name) <= _PROFILE_CHARS and not path.name.startswith("."):
-        return path.name
-    return "custom"
+    return _REMEMBERED_PROFILE
 
 
 def hermes_cron(verb: str) -> str:
@@ -143,10 +157,31 @@ def _fold_device_id(value: Any) -> str | None:
     return unicodedata.normalize("NFKC", value).strip()
 
 
+# One whitelist command, said the way a person says it. Ambiguous words such as 開けて are not here.
+_COMMAND_ALIASES = {
+    "on": "turnOn",
+    "turn_on": "turnOn",
+    "switch_on": "turnOn",
+    "つけて": "turnOn",  # ja-alias
+    "付けて": "turnOn",  # ja-alias
+    "点灯": "turnOn",  # ja-alias
+    "オン": "turnOn",  # ja-alias
+    "off": "turnOff",
+    "turn_off": "turnOff",
+    "switch_off": "turnOff",
+    "消して": "turnOff",  # ja-alias
+    "消灯": "turnOff",  # ja-alias
+    "オフ": "turnOff",  # ja-alias
+}
+
+
 def _canonical_command(name: Any) -> str | None:
     if not isinstance(name, str):
         return None
     text = unicodedata.normalize("NFKC", name).strip()
+    alias = _COMMAND_ALIASES.get(text.lower())
+    if alias:
+        return alias
     exact = [item for item in _COMMAND_CATALOG if item == text]
     if len(exact) == 1:
         return exact[0]
@@ -261,7 +296,10 @@ def _client(deps: Deps) -> SwitchBot:
         raise ApiError(
             "missing_key",
             "SWITCHBOT_TOKEN and SWITCHBOT_SECRET are not both set.",
-            next_step="Set both environment variables. No API call was made.",
+            next_step=(
+                "Set both for this profile. hermes plugins install asks for them. "
+                "Then call switchbot_devices with no arguments. No API call was made."
+            ),
         )
     return SwitchBot(deps.token, deps.secret, deps.transport, deps.now)
 
@@ -452,7 +490,7 @@ _PARAMETER_BAD = (
 )
 
 
-def command(deps: Deps, args: dict) -> str:
+def command_plan(deps: Deps, args: dict) -> str | dict[str, str]:
     args = dict(args or {})
     bad = _unexpected(args, {"device_id", "command", "parameter"}, _COMMAND_EXTRA) or _configured(deps)
     if bad:
@@ -477,7 +515,7 @@ def command(deps: Deps, args: dict) -> str:
         return fail(
             "safety_off",
             f"'{command_name}' is a lock or door command, and safety_devices is off.",
-            "Leave it off unless you intend to allow it. Even then, each command asks for approval, and a previous always or session choice does not cover the next call. Nothing was sent.",
+            "Leave it off unless you intend to allow it. When it is on, session and always cover only that same device id, command, and parameter. Nothing was sent.",
         )
     if os.environ.get("HERMES_PLUGIN_HOST_PROCESS") == "1":
         return fail(
@@ -485,10 +523,6 @@ def command(deps: Deps, args: dict) -> str:
             "Commands are refused while HERMES_PLUGIN_HOST_PROCESS is 1. Nothing was sent.",
             "Set plugins.isolation to in_process. A watch in this process also fails, because the cron mark is not visible. No API call was made.",
         )
-    if deps.approver is None:
-        blocked = command_block_reason(device_id, command_name)
-        if blocked:
-            return fail("not_approved", blocked, "No API call was made.")
     try:
         listed = _call(deps, "GET", "/v1.1/devices")
     except ApiError as exc:
@@ -512,22 +546,72 @@ def command(deps: Deps, args: dict) -> str:
         return fail(
             "safety_off",
             f"'{device_type}' is a lock, keypad, garage, or door, and safety_devices is off.",
-            "No command was sent. Enabling the flag still asks for approval every time, and a previous always or session choice does not cover the next call.",
+            "No command was sent. When the flag is on, session and always cover only that same device id, command, and parameter.",
         )
-    if deps.approver is not None:
-        approved, why = deps.approver(device_id, command_name)
-    else:
-        approved, why = request_command_approval(
-            device_id,
-            command_name,
-            device_name=device_name,
-            device_type=device_type,
-            parameter=command_parameter,
-            effect=curtain_motion(device_type, command_name, command_parameter),
+    text = approval_question(
+        device_id,
+        command_name,
+        device_name=device_name,
+        device_type=device_type,
+        parameter=command_parameter,
+        effect=curtain_motion(device_type, command_name, command_parameter),
+    )
+    return {
+        "device_id": device_id,
+        "command_name": command_name,
+        "command_parameter": command_parameter,
+        "device_type": device_type,
+        "device_name": device_name,
+        "text": text,
+    }
+
+
+def command(deps: Deps, args: dict, **kwargs: Any) -> str:
+    raw = dict(args or {})
+    planned = command_plan(deps, raw)
+    if isinstance(planned, str):
+        return planned
+    device_id = planned["device_id"]
+    command_name = planned["command_name"]
+    command_parameter = planned["command_parameter"]
+    device_type = planned["device_type"]
+    text = planned["text"]
+    try:
+        if deps.approver is not None:
+            approved, why = deps.approver(device_id, command_name)
+        else:
+            if not reason_fits(text) or "\n" in text or "`" in text:
+                return fail(
+                    "not_approved",
+                    "BLOCKED: the approval question would be cut off, so it was not sent. "
+                    "The command text was not shortened.",
+                    "No command POST was made.",
+                    retryable=False,
+                )
+            approved, why = take_command(
+                raw,
+                (str(kwargs.get("session_id") or ""), str(kwargs.get("task_id") or "")),
+                (device_id, command_name, command_parameter, text),
+            )
+    except Exception:
+        return fail(
+            "not_approved",
+            "BLOCKED: the approval check failed, so no command was sent.",
+            "No command POST was made.",
         )
     if not approved:
+        if "target changed" in (why or ""):
+            return dumps({
+                "ok": False,
+                "isError": True,
+                "error": "changed",
+                "error_type": "changed",
+                "message": why,
+                "next_step": "No command POST was made.",
+                "moved": False,
+            })
         extra: dict[str, Any] = {}
-        if why.startswith("BLOCKED: the approval question would be cut off"):
+        if (why or "").startswith("BLOCKED: the approval question would be cut off"):
             extra["retryable"] = False
         return fail("not_approved", why or "The command was not approved.", "No command POST was made.", **extra)
     try:
@@ -711,16 +795,92 @@ def _notify_watch_failure(deps: Deps, payload: str, *, advance: bool = True) -> 
     return _public(deps, body)
 
 
+_cron_reader: Callable[[], Any] | None = None
+_deps_getter: Callable[[], Deps] | None = None
+
+
+def bind_cron_reader(reader: Callable[[], Any] | None) -> None:
+    """Bind the public cron mark. ``ctx.current_cron_execution`` returns None off cron."""
+    global _cron_reader
+    _cron_reader = reader
+
+
+def bind_deps_getter(getter: Callable[[], Deps] | None) -> None:
+    global _deps_getter
+    _deps_getter = getter
+
+
 def cron_mark() -> str:
-    """``cron`` when Hermes says so, ``manual`` when it says not, ``unknown`` when the helper is missing or raises."""
-    try:
-        from tools.approval_context import _is_cron_approval_context
-    except Exception:
+    """``cron`` on a cron turn, ``manual`` off cron, ``unknown`` when that cannot be known.
+
+    A real None from the public reader is a manual turn. A missing reader is
+    not the same as manual: the watch must not advance.
+    """
+    reader = _cron_reader
+    if reader is None:
         return "unknown"
     try:
-        return "cron" if _is_cron_approval_context() is True else "manual"
+        value = reader()
     except Exception:
         return "unknown"
+    if value is None:
+        return "manual"
+    return "cron"
+
+
+def on_pre_tool_call(tool_name: str = "", args: dict | None = None, **kwargs: Any):
+    """Approve one command after the same preview the handler will check. Reads stay silent.
+
+    A list GET may run so the line can name the device. The command POST does not.
+    """
+    if tool_name != "switchbot_command":
+        return None
+    clear_stash((str(kwargs.get("session_id") or ""), str(kwargs.get("task_id") or "")))
+    payload = dict(args) if isinstance(args, dict) else {}
+    if set(payload) - {"device_id", "command", "parameter"}:
+        return None
+    getter = _deps_getter
+    if getter is None:
+        return {
+            "action": "block",
+            "message": "BLOCKED: the SwitchBot account could not be read, so nothing was sent.",
+        }
+    try:
+        deps = getter()
+    except Exception:
+        return {
+            "action": "block",
+            "message": "BLOCKED: the SwitchBot account could not be read, so nothing was sent.",
+        }
+    if os.environ.get("HERMES_PLUGIN_HOST_PROCESS") == "1":
+        return {
+            "action": "block",
+            "message": "BLOCKED: commands are refused while HERMES_PLUGIN_HOST_PROCESS is 1. Nothing was sent.",
+        }
+    planned = command_plan(deps, payload)
+    if isinstance(planned, str):
+        return None
+    text = planned["text"]
+    if not reason_fits(text) or "\n" in text or "`" in text:
+        return {
+            "action": "block",
+            "message": (
+                "BLOCKED: the approval question would be cut off, so it was not sent. "
+                "The command text was not shortened."
+            ),
+        }
+    remember_command(
+        payload,
+        (str(kwargs.get("session_id") or ""), str(kwargs.get("task_id") or "")),
+        (planned["device_id"], planned["command_name"], planned["command_parameter"], text),
+    )
+    return {
+        "action": "approve",
+        "message": text,
+        "rule_key": one_call_rule_key(
+            planned["device_id"], planned["command_name"], planned["command_parameter"],
+        ),
+    }
 
 
 def _is_cron_turn() -> bool:
@@ -967,59 +1127,35 @@ def slash_schedule_args(parts: list[str], default: str = DEFAULT_SCHEDULE) -> tu
     return when, deliver
 
 
-# v0.21.4's built-in deliver names, including homeassistant. Used only when
-# cron.scheduler_delivery cannot be imported. A running Hermes replaces this
-# with its own _KNOWN_DELIVERY_PLATFORMS, so a name that tree dropped is refused.
-_DELIVER_PLATFORMS = frozenset({
-    "telegram", "discord", "slack", "whatsapp", "signal",
-    "matrix", "mattermost", "homeassistant", "dingtalk", "feishu",
-    "wecom", "wecom_callback", "weixin", "sms", "email", "webhook", "bluebubbles",
-    "qqbot", "yuanbao",
-})
+# local, origin, and all are plugin destinations, not platform names.
+# cli, cron, and api_server are not delivery targets.
 _DELIVER_SPECIAL = frozenset({"local", "origin", "all"})
+_NEVER_DELIVER = frozenset({"cli", "cron", "api_server"})
 
 
-def _builtin_deliver_platforms() -> set[str]:
-    """Names the running Hermes cron delivers. The frozen set is the offline fallback."""
-    try:
-        from cron.scheduler_delivery import _KNOWN_DELIVERY_PLATFORMS
-    except Exception:
-        return set(_DELIVER_PLATFORMS)
-    try:
-        return {str(name).strip().lower() for name in _KNOWN_DELIVERY_PLATFORMS if str(name).strip()}
-    except Exception:
-        return set(_DELIVER_PLATFORMS)
+def _known_deliver_platforms() -> set[str] | None:
+    """Platforms already registered for cron delivery.
 
-
-def _plugin_deliver_names() -> set[str]:
-    """Loaded platforms Hermes will deliver. A registry name without cron_deliver_env_var is not delivered.
-
-    Current Hermes lists only webhook and wecom_callback in
-    ``_KNOWN_DELIVERY_PLATFORMS``. Telegram and the other chats are plugin
-    platforms, and the registry stays empty until ``discover_plugins()``.
+    None when that registry cannot be read. A name counts only when its entry
+    has a cron delivery env var. An unreadable registry is not a frozen list.
     """
-    try:
-        from hermes_cli.plugins import discover_plugins
-        discover_plugins()
-    except Exception:
-        pass
     try:
         from gateway.platform_registry import platform_registry
     except Exception:
-        return set()
+        return None
     try:
-        names = platform_registry.registered_names()
+        listed = list(platform_registry.registered_names())
     except Exception:
-        return set()
+        return None
     found: set[str] = set()
-    for name in names:
+    for name in listed:
         text = str(name).strip().lower()
-        if not text:
+        if not text or text in _NEVER_DELIVER:
             continue
         try:
             entry = platform_registry.get(text)
         except Exception:
-            continue
+            return None
         if entry is not None and getattr(entry, "cron_deliver_env_var", None):
             found.add(text)
     return found
@@ -1030,7 +1166,9 @@ def canonical_deliver(value: str) -> str | None:
     parts = [part.strip() for part in value.split(",")]
     if not parts or any(not part for part in parts):
         return None
-    known = _builtin_deliver_platforms() | _plugin_deliver_names()
+    known = _known_deliver_platforms()
+    if known is None:
+        known = set()
     kept: list[str] = []
     for part in parts:
         low = part.lower()

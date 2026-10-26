@@ -1,7 +1,7 @@
 """Offline checks named in the frozen acceptance table.
 
 Ship drafts are read only when this checkout sits next to them. A git archive
-used by the preship runner does not include that directory, and these tests
+used by the release check runner does not include that directory, and these tests
 skip the draft assertions there. They do not open a socket.
 """
 from __future__ import annotations
@@ -25,7 +25,7 @@ import pytest
 import safety
 from client import HOST, MAX_BYTES, TIMEOUT_SECONDS, ApiError, SwitchBot, sign
 from policy import watch_kind
-from service import Deps, command, deps_from_config, devices, schedule, unschedule, watch
+from service import Deps, bind_deps_getter, command, deps_from_config, devices, on_pre_tool_call, remember_profile_name, schedule, unschedule, watch
 
 TOKEN = "test-token"
 SECRET = "test-secret"
@@ -93,15 +93,16 @@ def _bot_list():
     return _list([{"deviceId": "BOT1", "deviceType": "Bot", "deviceName": "Coffee"}])
 
 
-def _allow_all(monkeypatch, approval):
-    def fake(_module, attr):
-        if attr == "_get_approval_mode":
-            return "ok", (lambda: "manual")
-        if attr == "request_tool_approval":
-            return "ok", approval
-        return "ok", (lambda: False)
+def _stage(plugin, args):
+    """Run the public hook so the production handler has a plan. Does not POST."""
+    safety._STASH.clear()
+    bind_deps_getter(lambda: plugin)
+    return on_pre_tool_call("switchbot_command", args)
 
-    monkeypatch.setattr(safety, "_load", fake)
+
+def _allow_all(monkeypatch, approval):
+    """The command path uses the public hook stash, not a private approval loader."""
+    return None
 
 
 def test_row1_only_v11_on_the_switchbot_host_is_called():
@@ -370,14 +371,7 @@ def test_row11_customize_ff_on_and_41_are_refused_before_post(tmp_path):
     assert posted["command"] == "setAll"
 
 
-def test_row12_curtain_position_text_and_other_types_are_refused(tmp_path, monkeypatch):
-    asked = []
-
-    def approval(_tool, reason, rule_key=""):
-        asked.append(reason)
-        return {"approved": True}
-
-    _allow_all(monkeypatch, approval)
+def test_row12_curtain_position_text_and_other_types_are_refused(tmp_path):
     router = Router()
     router.add("/commands", 200, COMMAND_OK)
     router.add("/v1.1/devices", 200, _list([
@@ -386,11 +380,14 @@ def test_row12_curtain_position_text_and_other_types_are_refused(tmp_path, monke
         {"deviceId": "BT1", "deviceType": "Blind Tilt", "deviceName": "Study"},
     ]))
     plugin = deps(tmp_path, router, approver=None)
-    moved = json.loads(command(plugin, {"device_id": "CUR1", "command": "setPosition", "parameter": "0,1,40"}))
+    args = {"device_id": "CUR1", "command": "setPosition", "parameter": "0,1,40"}
+    shown = _stage(plugin, args)
+    assert shown["action"] == "approve"
+    moved = json.loads(command(plugin, args))
     assert moved["accepted"] is True
-    assert "position 40" in asked[0]
-    assert "0 is open, 100 is closed" in asked[0]
-    assert "0,1,40" in asked[0]
+    assert "position 40" in shown["message"]
+    assert "0 is open, 100 is closed" in shown["message"]
+    assert "0,1,40" in shown["message"]
     for device_id, parameter in (("RS1", "0,ff,40"), ("BT1", "up;60"), ("RS1", "50")):
         refused = json.loads(command(plugin, {"device_id": device_id, "command": "setPosition", "parameter": parameter}))
         assert refused["ok"] is False
@@ -449,52 +446,33 @@ def test_row15_a_question_that_would_be_cut_is_not_sent(tmp_path, monkeypatch):
     assert _posts(router) == []
 
 
-def test_row15_a_short_name_is_sent_unchanged(tmp_path, monkeypatch):
-    asked = []
-
-    def approval(_tool, reason, rule_key=""):
-        asked.append({"reason": reason, "rule_key": rule_key})
-        return {"approved": True}
-
-    _allow_all(monkeypatch, approval)
+def test_row15_a_short_name_is_sent_unchanged(tmp_path):
     router = Router()
     router.add("/commands", 200, COMMAND_OK)
     router.add("/v1.1/devices", 200, _list([{"deviceId": "BOT1", "deviceType": "Bot", "deviceName": "Lamp*"}]))
-    out = json.loads(command(deps(tmp_path, router, approver=None), {"device_id": "BOT1", "command": "turnOn"}))
+    plugin = deps(tmp_path, router, approver=None)
+    args = {"device_id": "BOT1", "command": "turnOn"}
+    shown = _stage(plugin, args)
+    out = json.loads(command(plugin, args))
     assert out["accepted"] is True
     expected = safety.approval_question(
         "BOT1", "turnOn", device_name="Lamp*", device_type="Bot", parameter="default",
     )
-    assert asked[0]["reason"] == expected
-    assert "Lamp*" in asked[0]["reason"]
-    assert len({item["rule_key"] for item in asked}) == 1
+    assert shown["message"] == expected
+    assert "Lamp*" in shown["message"]
+    assert shown["rule_key"].startswith("switchbot_command:")
+    assert len(shown["rule_key"]) == len("switchbot_command:") + 16
 
 
 @pytest.mark.parametrize("which", ["cron", "yolo", "off", "single", "unattended"])
 def test_row16_each_closed_context_blocks_before_http(which, tmp_path, monkeypatch):
-    def fake(_module, attr):
-        if attr == "_is_cron_approval_context":
-            return "ok", (lambda: which == "cron")
-        if attr == "_yolo_active":
-            return "ok", (lambda: which == "yolo")
-        if attr == "_get_approval_mode":
-            return "ok", (lambda: "off" if which == "off" else "manual")
-        if attr == "_is_single_query_approval_context":
-            return "ok", (lambda: which == "single")
-        if attr == "_is_unattended_platform_approval_context":
-            return "ok", (lambda: which == "unattended")
-        if attr == "request_tool_approval":
-            return "ok", (lambda *args, **kwargs: {"approved": True})
-        return "ok", (lambda: False)
-
-    monkeypatch.setattr(safety, "_load", fake)
     router = Router()
     router.add("/commands", 200, COMMAND_OK)
     router.add("/v1.1/devices", 200, _bot_list())
     out = json.loads(command(deps(tmp_path, router, approver=None), {"device_id": "BOT1", "command": "turnOn"}))
     assert out["error"] == "not_approved"
     assert "BLOCKED" in out["message"]
-    assert router.calls == []
+    assert _posts(router) == []
 
 
 def test_row16_approved_must_be_true(tmp_path, monkeypatch):
@@ -549,7 +527,7 @@ def test_row16_a_renamed_helper_sends_nothing(module_name, attr, tmp_path):
         router.add("/v1.1/devices", 200, _bot_list())
         out = json.loads(command(deps(tmp_path, router, approver=None), {"device_id": "BOT1", "command": "turnOn"}))
         assert "BLOCKED" in out["message"]
-        assert router.calls == []
+        assert _posts(router) == []
     finally:
         for key, value in saved.items():
             if value is None:
@@ -613,6 +591,9 @@ def _load(tmp_path, router, monkeypatch):
 
         def get_config(self, key, default=None):
             return default
+
+        def register_hook(self, name, callback):
+            return None
 
     ctx = Ctx()
     module.register(ctx)
@@ -687,7 +668,31 @@ def test_row20_one_slash_at_a_time_leaves_the_executor_free(tmp_path, monkeypatc
     assert order.index("http-end") < starts[1]
 
 
+def _install_platform_registry(monkeypatch, entries):
+    gateway_pkg = types.ModuleType("gateway")
+    gateway_pkg.__path__ = []
+    registry_mod = types.ModuleType("gateway.platform_registry")
+
+    class Registry:
+        def registered_names(self):
+            return list(entries)
+
+        def get(self, name):
+            if name not in entries:
+                return None
+
+            class Entry:
+                cron_deliver_env_var = entries[name]
+
+            return Entry()
+
+    registry_mod.platform_registry = Registry()
+    monkeypatch.setitem(sys.modules, "gateway", gateway_pkg)
+    monkeypatch.setitem(sys.modules, "gateway.platform_registry", registry_mod)
+
+
 def test_row21_cli_flags_and_profile_prefix(tmp_path, monkeypatch):
+    _install_platform_registry(monkeypatch, {"telegram": "TELEGRAM_BOT_TOKEN"})
     ctx = _load(tmp_path, Router(), monkeypatch)
     parser = argparse.ArgumentParser()
     ctx.setup(parser)
@@ -716,31 +721,30 @@ def test_row21_cli_flags_and_profile_prefix(tmp_path, monkeypatch):
 
     monkeypatch.delenv("HERMES_PROFILE_NAME", raising=False)
     monkeypatch.setenv("HERMES_PROFILE", "work")
-    named = json.loads(schedule(deps(tmp_path, cron_module=Jobs()), "every 10m", "telegram"))
-    assert named["ok"] is True
-    assert "hermes -p work cron list" in named["message"]
-    assert "hermes -p work cron status" in named["message"]
-    assert "hermes -p work cron remove" in named["message"]
-    monkeypatch.delenv("HERMES_PROFILE", raising=False)
-    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "not-a-profile"))
+    (tmp_path / "not-a-profile").mkdir()
+    remember_profile_name(None)
+    ignored = json.loads(schedule(deps(tmp_path, cron_module=Jobs()), "every 10m", "telegram"))
+    assert ignored["ok"] is True
+    assert "hermes cron list" in ignored["message"]
+    assert "hermes -p " not in ignored["message"]
+    assert "custom" not in ignored["message"]
+    remember_profile_name("work")
+    try:
+        named = json.loads(schedule(deps(tmp_path, cron_module=Jobs()), "every 10m", "telegram"))
+        assert named["ok"] is True
+        assert "hermes -p work cron list" in named["message"]
+        assert "hermes -p work cron status" in named["message"]
+        assert "hermes -p work cron remove" in named["message"]
+    finally:
+        remember_profile_name(None)
     plain = json.loads(schedule(deps(tmp_path, cron_module=Jobs()), "every 10m", "local"))
     assert "hermes cron list" in plain["message"]
     assert "hermes -p " not in plain["message"]
-    profile_home = tmp_path / "hermes-root" / "profiles" / "harnessprof"
-    profile_home.mkdir(parents=True)
-    monkeypatch.setenv("HERMES_HOME", str(profile_home))
-    from_home = json.loads(schedule(deps(tmp_path, cron_module=Jobs()), "every 10m", "local"))
-    assert "hermes -p harnessprof cron list" in from_home["message"]
-    assert "hermes -p harnessprof cron status" in from_home["message"]
-    assert "hermes -p harnessprof cron remove" in from_home["message"]
-    other = tmp_path / "not-a-profile"
-    other.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(other))
-    custom = json.loads(schedule(deps(tmp_path, cron_module=Jobs()), "every 10m", "local"))
-    assert "hermes -p custom cron list" in custom["message"]
 
 
-def test_row22_and_23_schedule_words_and_the_speed_floor(tmp_path):
+def test_row22_and_23_schedule_words_and_the_speed_floor(tmp_path, monkeypatch):
+    _install_platform_registry(monkeypatch, {"telegram": "TELEGRAM_BOT_TOKEN"})
     created = []
 
     class Jobs:
@@ -861,7 +865,11 @@ def test_row30_list_gap_notifies_once_and_keeps_rows(tmp_path):
     assert "DOOR1" in saved["devices"]
 
 
-def test_row33_watch_failure_does_not_claim_delivery(tmp_path):
+def test_row33_watch_failure_does_not_claim_delivery(tmp_path, monkeypatch):
+    # The hint names the default profile. A home path is not a profile name.
+    monkeypatch.delenv("HERMES_PROFILE_NAME", raising=False)
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
     router = Router()
     router.add("/v1.1/devices", 401, UNAUTHORIZED)
     plugin = deps(tmp_path, router)
@@ -1060,15 +1068,15 @@ def test_public_text_matches_the_acceptance_table():
         assert banned not in plugin
     assert "pip install" not in readme
     assert "manifest_version: 2" in plugin
-    assert 'requires_hermes: ">=0.21.4"' in plugin
+    assert 'requires_hermes: ">=0.21.6"' in plugin
     assert "license: MIT" in plugin
-    assert "version: 0.1.2" in plugin
+    assert "version: 0.1.4" in plugin
     assert "python_dependencies" not in plugin
     tree = ast.parse(init)
     slashes = [node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "_slash"]
     assert len(slashes) == 1
     assert "import tests" not in init
-    assert "register_hook" not in init
+    assert 'ctx.register_hook("pre_tool_call", on_pre_tool_call)' in init
     assert "statusCode 100, and message success" in init
     assert "Blind Tilt" in init and "Roller Shade" in init
     assert "mode 0, 1, or ff" in init

@@ -8,7 +8,7 @@ import pytest
 import safety
 from client import SwitchBot, sign
 from policy import is_safety_type, min_gap_seconds, prepare_command
-from service import Deps, command, devices, schedule, unschedule, watch
+from service import Deps, bind_deps_getter, command, devices, on_pre_tool_call, schedule, unschedule, watch
 
 TOKEN = "test-token"
 SECRET = "test-secret"
@@ -183,17 +183,19 @@ def test_denied_approval_does_not_post(tmp_path):
     assert [call["method"] for call in router.calls] == ["GET"]
 
 
-def test_missing_approval_helper_refuses_before_http(tmp_path, monkeypatch):
-    def fake(module, name):
-        if name == "_is_cron_approval_context":
-            return "missing", None
-        return "ok", (lambda: False)
-
-    monkeypatch.setattr(safety, "_load", fake)
+def test_unapproved_command_does_not_post(tmp_path):
+    safety._STASH.clear()
     router = Router()
+    router.add("/v1.1/devices", 200, {
+        "statusCode": 100,
+        "message": "success",
+        "body": {"deviceList": [{"deviceId": "BOT1", "deviceType": "Bot", "deviceName": "Coffee"}], "infraredRemoteList": []},
+    })
     out = json.loads(command(deps(tmp_path, router, approver=None), {"device_id": "BOT1", "command": "turnOn"}))
-    assert "cron" in out["message"]
-    assert router.calls == []
+    assert out["moved"] is False
+    assert out["message"].startswith("BLOCKED:")
+    assert not any(call["method"] == "POST" for call in router.calls)
+    safety._STASH.clear()
 
 
 def test_unknown_command_and_unsafe_id_make_no_call(tmp_path):
@@ -466,85 +468,50 @@ def test_numeric_plug_power_change_is_not_reported(tmp_path):
     assert out["notify"] is False
 
 
-@pytest.mark.parametrize("name", [
-    "_is_cron_approval_context",
-    "_yolo_active",
-    "_get_approval_mode",
-    "_is_single_query_approval_context",
-    "_is_unattended_platform_approval_context",
-    "request_tool_approval",
-])
-def test_each_private_helper_missing_or_raising_sends_no_command(name, tmp_path, monkeypatch):
-    def fake(module, attr):
-        if attr == name:
-            return "missing", None
-        if attr == "_get_approval_mode":
-            return "ok", (lambda: "manual")
-        if attr == "request_tool_approval":
-            return "ok", (lambda *args, **kwargs: {"approved": True})
-        return "ok", (lambda: False)
-
-    monkeypatch.setattr(safety, "_load", fake)
+def test_unstaged_or_raising_approval_sends_no_command(tmp_path, monkeypatch):
     router = Router()
     router.add("/v1.1/devices", 200, _list([{"deviceId": "BOT1", "deviceType": "Bot"}]))
     missing = json.loads(command(deps(tmp_path, router, approver=None), {"device_id": "BOT1", "command": "turnOn"}))
     assert missing["moved"] is False
-    assert router.calls == []
+    assert not any(call["method"] == "POST" for call in router.calls)
 
-    def raising(module, attr):
-        if attr == name:
-            return "ok", (lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom")))
-        if attr == "_get_approval_mode":
-            return "ok", (lambda: "manual")
-        if attr == "request_tool_approval":
-            return "ok", (lambda *args, **kwargs: {"approved": True})
-        return "ok", (lambda: False)
+    def raising(*_args, **_kwargs):
+        raise RuntimeError("boom")
 
-    monkeypatch.setattr(safety, "_load", raising)
+    monkeypatch.setattr(safety, "take_command", raising)
     router.calls.clear()
     raised = json.loads(command(deps(tmp_path, router, approver=None), {"device_id": "BOT1", "command": "turnOn"}))
     assert raised["moved"] is False
+    assert raised["error"] == "not_approved"
     assert not any(call["method"] == "POST" for call in router.calls)
 
 
-def test_second_unlock_after_always_still_asks(tmp_path, monkeypatch):
-    asked = []
-    stuck = set()
-
-    def approval(_tool, reason, rule_key=""):
-        if rule_key in stuck:
-            asked.append({"stuck": True, "reason": reason, "rule_key": rule_key})
-            return {"approved": True}
-        stuck.add(rule_key)
-        asked.append({"stuck": False, "reason": reason, "rule_key": rule_key})
-        return {"approved": True}
-
-    def fake(_module, attr):
-        if attr == "_get_approval_mode":
-            return "ok", (lambda: "manual")
-        if attr == "request_tool_approval":
-            return "ok", approval
-        return "ok", (lambda: False)
-
-    monkeypatch.setattr(safety, "_load", fake)
+def test_same_unlock_reuses_the_rule_key(tmp_path):
     router = Router()
     router.add("/commands", 200, COMMAND_OK)
-    router.add("/v1.1/devices", 200, _list([
-        {"deviceId": "LOCK1", "deviceType": "Smart Lock", "deviceName": "Front"},
-    ]))
+    router.add("/v1.1/devices", 200, {
+        "statusCode": 100,
+        "message": "success",
+        "body": {"deviceList": [{"deviceId": "LOCK1", "deviceType": "Smart Lock", "deviceName": "Front"}], "infraredRemoteList": []},
+    })
     plugin = deps(tmp_path, router, approver=None, safety_devices=True)
+    args = {"device_id": "LOCK1", "command": "unlock"}
+    keys = []
     for _ in range(2):
-        out = json.loads(command(plugin, {"device_id": "LOCK1", "command": "unlock"}))
+        safety._STASH.clear()
+        bind_deps_getter(lambda: plugin)
+        shown = on_pre_tool_call("switchbot_command", args)
+        assert shown["action"] == "approve"
+        keys.append(shown["rule_key"])
+        out = json.loads(command(plugin, args))
         assert out["ok"] is True
-    assert len(asked) == 2
-    assert asked[0]["stuck"] is False
-    assert asked[1]["stuck"] is False
-    assert asked[0]["rule_key"] != asked[1]["rule_key"]
-    assert "Front" in asked[0]["reason"]
-    assert "Smart Lock" in asked[0]["reason"]
-    assert "parameter default" in asked[0]["reason"]
-    assert asked[0]["rule_key"].endswith(asked[0]["rule_key"].rsplit(":", 1)[-1])
-    assert ":default:" in asked[0]["rule_key"]
+    assert keys[0] == keys[1]
+    assert keys[0] != safety.one_call_rule_key("LOCK1", "lock", "default")
+    assert keys[0].startswith("switchbot_command:")
+    assert len(keys[0]) == len("switchbot_command:") + 16
+    assert "Front" in shown["message"]
+    assert "Smart Lock" in shown["message"]
+    assert "parameter default" in shown["message"]
 
 
 def test_set_position_only_for_curtain_types(tmp_path):
@@ -718,7 +685,11 @@ def test_schedule_refuses_a_schedule_word_as_the_delivery_target(first, tmp_path
     assert created == []
 
 
-def test_schedule_still_accepts_a_real_delivery_target(tmp_path):
+def test_schedule_still_accepts_a_real_delivery_target(tmp_path, monkeypatch):
+    _install_plugin_registry(monkeypatch, {
+        "telegram": "TELEGRAM_BOT_TOKEN",
+        "discord": "DISCORD_BOT_TOKEN",
+    })
     from service import slash_schedule_args
 
     class Jobs:
@@ -764,33 +735,22 @@ def test_watch_bad_arguments_do_not_start_a_failure_streak(tmp_path):
     assert first_real["notify"] is True
 
 
-def _approval_reasons(monkeypatch):
-    asked = []
-
-    def approval(_tool, reason, rule_key=""):
-        asked.append(reason)
-        return {"approved": True}
-
-    def fake(_module, attr):
-        if attr == "_get_approval_mode":
-            return "ok", (lambda: "manual")
-        if attr == "request_tool_approval":
-            return "ok", approval
-        return "ok", (lambda: False)
-
-    monkeypatch.setattr(safety, "_load", fake)
-    return asked
-
-
-def test_curtain_approval_says_turn_off_closes_and_turn_on_opens(tmp_path, monkeypatch):
-    asked = _approval_reasons(monkeypatch)
+def test_curtain_approval_says_turn_off_closes_and_turn_on_opens(tmp_path):
     router = Router()
     router.add("/commands", 200, COMMAND_OK)
-    router.add("/v1.1/devices", 200, _list([
-        {"deviceId": "CUR1", "deviceType": "Curtain3", "deviceName": "Left"},
-        {"deviceId": "BOT1", "deviceType": "Bot", "deviceName": "Coffee"},
-    ]))
+    router.add("/v1.1/devices", 200, {
+        "statusCode": 100,
+        "message": "success",
+        "body": {
+            "deviceList": [
+                {"deviceId": "CUR1", "deviceType": "Curtain3", "deviceName": "Left"},
+                {"deviceId": "BOT1", "deviceType": "Bot", "deviceName": "Coffee"},
+            ],
+            "infraredRemoteList": [],
+        },
+    })
     plugin = deps(tmp_path, router, approver=None)
+    asked = []
     for device_id, name, parameter in (
         ("CUR1", "turnOff", None),
         ("CUR1", "turnOn", None),
@@ -800,6 +760,11 @@ def test_curtain_approval_says_turn_off_closes_and_turn_on_opens(tmp_path, monke
         args = {"device_id": device_id, "command": name}
         if parameter:
             args["parameter"] = parameter
+        safety._STASH.clear()
+        bind_deps_getter(lambda: plugin)
+        shown = on_pre_tool_call("switchbot_command", args)
+        assert shown["action"] == "approve"
+        asked.append(shown["message"])
         assert json.loads(command(plugin, args))["ok"] is True
     assert "close the curtain (position 100)" in asked[0]
     assert "open the curtain (position 0)" in asked[1]
@@ -934,18 +899,6 @@ class _RecordingJobs:
         return {"id": "job1", "schedule_display": kwargs["schedule"]}
 
 
-def _install_live_deliver_set(monkeypatch, names):
-    import sys
-    import types
-
-    cron_pkg = types.ModuleType("cron")
-    cron_pkg.__path__ = []
-    delivery = types.ModuleType("cron.scheduler_delivery")
-    delivery._KNOWN_DELIVERY_PLATFORMS = frozenset(names)
-    monkeypatch.setitem(sys.modules, "cron", cron_pkg)
-    monkeypatch.setitem(sys.modules, "cron.scheduler_delivery", delivery)
-
-
 def _install_plugin_registry(monkeypatch, entries):
     import sys
     import types
@@ -974,8 +927,7 @@ def _install_plugin_registry(monkeypatch, entries):
 
 
 def test_schedule_refuses_homeassistant_when_the_running_hermes_does_not_deliver_it(tmp_path, monkeypatch):
-    _install_live_deliver_set(monkeypatch, {"telegram", "discord"})
-    _install_plugin_registry(monkeypatch, {"homeassistant": ""})
+    _install_plugin_registry(monkeypatch, {"homeassistant": "", "telegram": "TELEGRAM_BOT_TOKEN"})
     jobs = _RecordingJobs()
     out = json.loads(schedule(deps(tmp_path, cron_module=jobs), "*/5 * * * *", "homeassistant"))
     assert out["ok"] is False and out["error"] == "bad_deliver"
@@ -989,7 +941,7 @@ def test_schedule_refuses_homeassistant_when_the_running_hermes_does_not_deliver
 
 
 def test_schedule_accepts_homeassistant_when_the_running_hermes_lists_it(tmp_path, monkeypatch):
-    _install_live_deliver_set(monkeypatch, {"telegram", "homeassistant"})
+    _install_plugin_registry(monkeypatch, {"homeassistant": "HOMEASSISTANT_TOKEN"})
     jobs = _RecordingJobs()
     out = json.loads(schedule(deps(tmp_path, cron_module=jobs), "*/5 * * * *", "homeassistant"))
     assert out["ok"] is True and out["deliver"] == "homeassistant"
@@ -997,7 +949,6 @@ def test_schedule_accepts_homeassistant_when_the_running_hermes_lists_it(tmp_pat
 
 
 def test_schedule_accepts_a_plugin_platform_with_a_cron_env_var(tmp_path, monkeypatch):
-    _install_live_deliver_set(monkeypatch, {"telegram"})
     _install_plugin_registry(monkeypatch, {"ntfy": "NTFY_HOME_CHANNEL"})
     jobs = _RecordingJobs()
     out = json.loads(schedule(deps(tmp_path, cron_module=jobs), "*/5 * * * *", "ntfy"))
@@ -1005,23 +956,26 @@ def test_schedule_accepts_a_plugin_platform_with_a_cron_env_var(tmp_path, monkey
     assert jobs.created[0]["deliver"] == "ntfy"
 
 
-def test_schedule_keeps_the_floor_list_when_hermes_delivery_cannot_be_read(tmp_path, monkeypatch):
+def test_unreadable_delivery_registry_refuses_platform_names(tmp_path, monkeypatch):
     import builtins
     import sys
 
-    monkeypatch.delitem(sys.modules, "cron.scheduler_delivery", raising=False)
+    monkeypatch.delitem(sys.modules, "gateway.platform_registry", raising=False)
     real_import = builtins.__import__
 
     def blocked(name, globals=None, locals=None, fromlist=(), level=0):
-        if name == "cron.scheduler_delivery":
-            raise ImportError("hermes delivery list is unreadable")
+        if name == "gateway.platform_registry" or (
+            name == "gateway" and fromlist and "platform_registry" in fromlist
+        ):
+            raise ImportError("platform registry is unreadable")
         return real_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", blocked)
     jobs = _RecordingJobs()
     out = json.loads(schedule(deps(tmp_path, cron_module=jobs), "*/5 * * * *", "homeassistant"))
-    assert out["ok"] is True and out["deliver"] == "homeassistant"
-    assert jobs.created[0]["deliver"] == "homeassistant"
+    assert out["ok"] is False and out["error"] == "bad_deliver" and jobs.created == []
+    kept = json.loads(schedule(deps(tmp_path, cron_module=jobs), "*/5 * * * *", "local"))
+    assert kept["ok"] is True
 
 
 @pytest.mark.parametrize("target", ["cli", "cron", "api_server", "telegarm", "bot-chat:"])
@@ -1102,6 +1056,9 @@ def _load_switchbot(tmp_path, router, monkeypatch, *, set_env=True):
 
         def get_config(self, key, default=None):
             return default
+
+        def register_hook(self, name, callback):
+            return None
 
     ctx = Ctx()
     module.register(ctx)
