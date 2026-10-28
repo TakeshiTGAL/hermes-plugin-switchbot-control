@@ -31,7 +31,7 @@ def hermes_binary() -> str:
     raise ApiError(
         "no_cron",
         "The hermes command was not found, so no cron job was changed.",
-        "Install Hermes, then run hermes cron create. No SwitchBot call was made.",
+        next_step="Install Hermes, then run hermes cron create. No SwitchBot call was made.",
     )
 
 
@@ -62,13 +62,13 @@ class PublicCron:
             raise ApiError(
                 "no_cron",
                 "The hermes command was not found, so no cron job was changed.",
-                "Install Hermes, then run hermes cron create. No SwitchBot call was made.",
+                next_step="Install Hermes, then run hermes cron create. No SwitchBot call was made.",
             ) from exc
         except subprocess.TimeoutExpired as exc:
             raise ApiError(
                 "no_cron",
                 "hermes cron did not finish within 60 seconds, so no cron job was changed.",
-                "Run hermes cron list and retry. No SwitchBot call was made.",
+                next_step="Run hermes cron list and retry. No SwitchBot call was made.",
             ) from exc
         text = _ANSI.sub("", (proc.stdout or "") + "\n" + (proc.stderr or ""))
         if proc.returncode != 0:
@@ -76,7 +76,7 @@ class PublicCron:
             raise ApiError(
                 "no_cron",
                 f"hermes cron failed ({detail}).",
-                "No SwitchBot call was made. hermes cron list shows the jobs.",
+                next_step="No SwitchBot call was made. hermes cron list shows the jobs.",
             )
         return text
 
@@ -112,7 +112,7 @@ class PublicCron:
             raise ApiError(
                 "no_cron",
                 "hermes cron create did not print a job id, so the watch was not confirmed.",
-                "Run hermes cron list. No SwitchBot call was made.",
+                next_step="Run hermes cron list. No SwitchBot call was made.",
             )
         job_id = _safe_job_id(found.group(1))
         shown = next((job for job in _parse_list(text) if job.get("id") == job_id), {})
@@ -171,7 +171,7 @@ def _script_name(value: str | None) -> str:
         raise ApiError(
             "no_cron",
             "The watch script name was not a file name under HERMES_HOME/scripts, so hermes cron was not started.",
-            "No SwitchBot call was made.",
+            next_step="No SwitchBot call was made.",
         )
     return text
 
@@ -182,7 +182,7 @@ def _safe_job_id(value: str) -> str:
         raise ApiError(
             "no_cron",
             "The cron job id was not usable, so it was not passed to hermes cron.",
-            "Run hermes cron list and remove the job by its id. No SwitchBot call was made.",
+            next_step="Run hermes cron list and remove the job by its id. No SwitchBot call was made.",
         )
     return text
 

@@ -110,7 +110,7 @@ def test_ten_queries_in_top_five(tmp_path):
     env["HERMES_AGENT_PYTHON"] = python
     env["HERMES_AGENT_SRC"] = src
     proc = subprocess.run(
-        [python, str(Path(__file__).resolve())], capture_output=True, text=True, env=env,
+        [python, str(Path(__file__).resolve())], capture_output=True, text=True, env=env, timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip().splitlines()[-1] == "10/10"

@@ -87,6 +87,8 @@ def test_schedule_again_edits_the_existing_job_and_unschedule_removes_the_script
     body = script.read_text(encoding="utf-8")
     assert "watch_stdout" in body
     assert "build_profile_secret_scope" in body
+    assert "os.environ.pop" in body
+    assert "SWITCHBOT_API_BASE" in body
     assert "cron.jobs" not in body
     assert "no_agent" not in body
     assert "[SILENT]" not in body
@@ -127,6 +129,7 @@ def _python_with_hermes() -> str | None:
         [sys.executable, "-c", "import hermes_constants"],
         capture_output=True,
         text=True,
+        timeout=30,
     )
     if done.returncode == 0:
         return sys.executable
@@ -140,10 +143,27 @@ def test_script_stdout_is_empty_or_the_watch_text(tmp_path):
     home = tmp_path / "home"
     plugin = home / "plugins" / "switchbot-control"
     plugin.mkdir(parents=True)
-    (plugin / "service.py").write_text("def watch_stdout():\n    return ''\n", encoding="utf-8")
+    (home / ".env").write_text(
+        "SWITCHBOT_TOKEN=scope-token\nSWITCHBOT_SECRET=scope-secret\nCANARY_ENV=canary-value\n",
+        encoding="utf-8",
+    )
+    (plugin / "service.py").write_text(
+        "import os\n"
+        "def watch_stdout():\n"
+        "    from agent.secret_scope import get_secret\n"
+        "    if os.environ.get('CANARY_ENV'):\n"
+        "        return 'env-leak'\n"
+        "    if get_secret('CANARY_ENV', ''):\n"
+        "        return 'scope-leak'\n"
+        "    if not get_secret('SWITCHBOT_TOKEN', ''):\n"
+        "        return 'token-missing'\n"
+        "    return ''\n",
+        encoding="utf-8",
+    )
     env = os.environ.copy()
     env["HERMES_HOME"] = str(home)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["CANARY_ENV"] = "canary-value"
     old = os.environ.get("HERMES_HOME")
     os.environ["HERMES_HOME"] = str(home)
     try:
@@ -154,14 +174,77 @@ def test_script_stdout_is_empty_or_the_watch_text(tmp_path):
         else:
             os.environ["HERMES_HOME"] = old
     script = home / "scripts" / service.SCRIPT_NAME
-    quiet = subprocess.run([python, str(script)], capture_output=True, text=True, env=env)
+    quiet = subprocess.run([python, str(script)], capture_output=True, text=True, env=env, timeout=30)
     assert quiet.returncode == 0, quiet.stderr
     assert quiet.stdout == ""
     (plugin / "service.py").write_text("def watch_stdout():\n    return 'hello meter'\n", encoding="utf-8")
-    loud = subprocess.run([python, str(script)], capture_output=True, text=True, env=env)
+    loud = subprocess.run([python, str(script)], capture_output=True, text=True, env=env, timeout=30)
     assert loud.returncode == 0, loud.stderr
     assert loud.stdout == "hello meter\n"
     (plugin / "service.py").unlink()
-    missing = subprocess.run([python, str(script)], capture_output=True, text=True, env=env)
+    missing = subprocess.run([python, str(script)], capture_output=True, text=True, env=env, timeout=30)
     assert missing.returncode != 0
     assert missing.stdout == ""
+
+
+def test_failed_cron_keeps_stderr_and_unschedule_removes_the_script(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    fake = tmp_path / "fake-cron"
+    fake.write_text("#!/bin/sh\necho cron-broke-stderr >&2\nexit 1\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("HERMES_CRON_BIN", str(fake))
+    plugin = deps(tmp_path / "data")
+    out = json.loads(service.schedule(plugin, "*/5 * * * *", "local"))
+    assert out["ok"] is False
+    assert "TypeError" not in out["message"]
+    assert "cron-broke-stderr" in out["message"]
+    script = home / "scripts" / service.SCRIPT_NAME
+    assert script.is_file()
+    gone = json.loads(service.unschedule(plugin))
+    assert gone["ok"] is False
+    assert "TypeError" not in gone["message"]
+    assert "cron-broke-stderr" in gone["message"]
+    assert "The watch script was removed." in gone["message"]
+    assert "The cron job was not removed." in gone["next_step"]
+    assert not script.exists()
+
+
+def test_leftover_model_turn_blocks_other_tools(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    folder = home / "plugin-data" / "switchbot-control"
+    folder.mkdir(parents=True)
+    (folder / "cron_job.json").write_text(json.dumps({"job_id": "saved-job"}), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    class Mark:
+        def __init__(self, job_id, job_name):
+            self.job_id = job_id
+            self.job_name = job_name
+
+    previous = service._cron_reader
+    try:
+        service.bind_cron_reader(lambda: Mark("watch-job", "switchbot-control"))
+        blocked = service.on_pre_tool_call("terminal", {"command": "id"})
+        assert blocked["action"] == "block"
+        assert "only switchbot_devices" in blocked["message"]
+        assert service.on_pre_tool_call("switchbot_watch", {}) is None
+        assert service.on_pre_tool_call("switchbot_devices", {}) is None
+        assert service.on_pre_tool_call("tool_search", {}) is None
+        assert service.on_pre_tool_call("tool_describe", {}) is None
+        assert service.on_pre_tool_call("tool_call", {}) is None
+        command = service.on_pre_tool_call(
+            "switchbot_command", {"device_id": "BOT1", "command": "turnOn"},
+        )
+        assert command["action"] == "block"
+        assert "even after always" in command["message"]
+        service.bind_cron_reader(lambda: Mark("saved-job", "renamed-by-hand"))
+        renamed = service.on_pre_tool_call("terminal", {"command": "id"})
+        assert renamed["action"] == "block"
+        service.bind_cron_reader(lambda: Mark("note-job", "daily-note"))
+        assert service.on_pre_tool_call("terminal", {"command": "id"}) is None
+        service.bind_cron_reader(lambda: None)
+        assert service.on_pre_tool_call("terminal", {"command": "id"}) is None
+    finally:
+        service.bind_cron_reader(previous)

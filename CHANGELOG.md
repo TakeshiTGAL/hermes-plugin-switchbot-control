@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+Cron failures pass `ApiError` `next_step` as a keyword and keep the cron command's stderr. unschedule still removes the watch script when that command fails, and the message says the job was not removed. The watch script keeps `SWITCHBOT_TOKEN`, `SWITCHBOT_SECRET`, and `SWITCHBOT_API_BASE`, and drops every other profile `.env` key from the process and from the secret scope before it reads the token. A job made by 0.1.x keeps its model turn until the next schedule. On that turn, pre_tool_call allows `switchbot_devices`, `switchbot_watch`, `tool_search`, `tool_describe`, and `tool_call`, and blocks every other tool. A saved job id is included. Another cron job and a chat stay unchanged. `switchbot_command` on a cron turn is still refused before a request, even after always.
+
 ## 0.2.0
 
 Each watch run costs 0 tokens. The unmanned run holds no tools. schedule writes `HERMES_HOME/scripts/switchbot-control-watch.py` and creates the job with `hermes cron create --no-agent --script`. An existing model job is switched with `hermes cron edit --script --no-agent`. Empty stdout sends nothing. unschedule removes the job and the script. The watch cron no longer narrows tools in `pre_tool_call`. `switchbot_command` on a cron turn, `hermes -q`, and a webhook is still refused before a request, even after always. Lock and door commands still ask every time. The script reads `SWITCHBOT_TOKEN` and `SWITCHBOT_SECRET` only after it binds the profile secret scope. It does not print those values. A loopback `SWITCHBOT_API_BASE` is read with `get_secret` on each request. Any other value is ignored.

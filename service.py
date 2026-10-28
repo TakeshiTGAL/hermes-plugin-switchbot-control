@@ -84,13 +84,22 @@ SCRIPT_NAME = "switchbot-control-watch.py"
 # stdout as the cron message. Empty stdout sends nothing. The backslash-n below
 # is the newline escape the generated file contains. The script binds the profile
 # secret scope before the watch reads SWITCHBOT_TOKEN and SWITCHBOT_SECRET.
+# Every other key from the profile .env is dropped from the process and from that scope.
 WATCH_SCRIPT = '''"""switchbot-control watch. Hermes delivers stdout and sends nothing when it is empty."""
+import os
 import sys
 from hermes_constants import get_hermes_home
 from agent.secret_scope import build_profile_secret_scope, set_secret_scope
 
 home = get_hermes_home()
-set_secret_scope(build_profile_secret_scope(home), profile_home=str(home))
+loaded = build_profile_secret_scope(home)
+keep_names = ("SWITCHBOT_TOKEN", "SWITCHBOT_SECRET", "SWITCHBOT_API_BASE")
+kept = {name: loaded[name] for name in keep_names if name in loaded}
+runtime = ("HERMES_HOME", "PATH", "HOME", "PYTHONPATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "VIRTUAL_ENV")
+for name in loaded:
+    if name not in kept and name not in runtime:
+        os.environ.pop(name, None)
+set_secret_scope(kept, profile_home=str(home))
 plugin = home / "plugins" / "switchbot-control"
 if not (plugin / "service.py").is_file():
     print(
@@ -891,13 +900,80 @@ def cron_mark() -> str:
     return "cron"
 
 
+_LEFTOVER_ALLOWED = frozenset({
+    "switchbot_devices",
+    "switchbot_watch",
+    "tool_search",
+    "tool_describe",
+    "tool_call",
+    "switchbot_command",
+})
+LEFTOVER_WATCH_BLOCK = (
+    "BLOCKED: this watch cron turn may call only switchbot_devices, switchbot_watch, "
+    "tool_search, tool_describe, and tool_call. "
+    "Other tools stay closed until the next schedule switches that job to the script. "
+    "Nothing was sent."
+)
+
+
+def _hook_cron():
+    reader = _cron_reader
+    if reader is None:
+        return None
+    try:
+        return reader()
+    except Exception:
+        return None
+
+
+def _saved_watch_job_id_from_home() -> str:
+    """Job id schedule stored. The person's ~/.hermes is not opened."""
+    home = os.environ.get("HERMES_HOME", "").strip()
+    if not home:
+        return ""
+    path = Path(home)
+    if _user_hermes_home(path):
+        return ""
+    file = path / "plugin-data" / "switchbot-control" / "cron_job.json"
+    try:
+        raw = json.loads(file.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    if not isinstance(raw, dict) or not isinstance(raw.get("job_id"), str):
+        return ""
+    text = raw["job_id"].strip()
+    if not text or text.startswith("-") or any(ch.isspace() for ch in text):
+        return ""
+    return text
+
+
+def leftover_watch_cron() -> bool:
+    """True on a model turn of this watch, including a 0.1.x job not switched yet.
+
+    The no-agent script runs in another process and does not enter this hook.
+    A match is the job name ``switchbot-control`` or the id in cron_job.json.
+    """
+    current = _hook_cron()
+    if current is None:
+        return False
+    if str(getattr(current, "job_name", "") or "") == JOB_NAME:
+        return True
+    job_id = str(getattr(current, "job_id", "") or "")
+    saved = _saved_watch_job_id_from_home()
+    return bool(job_id) and job_id == saved
+
+
 def on_pre_tool_call(tool_name: str = "", args: dict | None = None, **kwargs: Any):
     """Approve one command after the same preview the handler will check. Reads stay silent.
 
     A list GET may run so the line can name the device. The command POST does not.
-    The scheduled watch is a script and does not narrow other tools.
-    switchbot_command on a cron turn still falls through to the unattended refusal below.
+    The no-agent script does not enter this hook. A leftover 0.1.x model turn of
+    this job may call the watch tools and the three bridge tools. Every other
+    tool is blocked on that turn. switchbot_command on a cron turn still falls
+    through to the unattended refusal below.
     """
+    if leftover_watch_cron() and tool_name not in _LEFTOVER_ALLOWED:
+        return {"action": "block", "message": LEFTOVER_WATCH_BLOCK}
     if tool_name != "switchbot_command":
         return None
     clear_stash((str(kwargs.get("session_id") or ""), str(kwargs.get("task_id") or "")))
@@ -1566,12 +1642,16 @@ def schedule(deps: Deps, when: str = DEFAULT_SCHEDULE, deliver: str = "") -> str
             "wakeAgent=false is not how this watch stays quiet. "
             + switched
             + "A job made by 0.1.x keeps its model turn until the next schedule. "
+            "On that turn, pre_tool_call allows switchbot_devices, switchbot_watch, "
+            "tool_search, tool_describe, and tool_call, and blocks every other tool. "
+            "A saved job id is included. Another cron job and a chat stay unchanged. "
             "switchbot_watch still reads on demand. A chat does not advance the cron files. "
             "A cron turn cannot send switchbot_command, even after always. "
             "The default every 5 minutes is 288 schedule slots a day, and each one costs 0 tokens. "
             "If a run is still going, Hermes skips the next slot. "
             "Removing this plugin does not remove the job. "
             "While this plugin is installed, remove it with hermes switchbot-control unschedule. "
+            "If hermes cron fails, unschedule still removes the watch script and says the job was not removed. "
             f"After uninstall that command is gone, so remove it with {hermes_cron('remove')}. "
             f"{hermes_cron('list')} only shows the job. {hermes_cron('status')} shows one job. "
             + (
@@ -1586,6 +1666,7 @@ def schedule(deps: Deps, when: str = DEFAULT_SCHEDULE, deliver: str = "") -> str
 
 def unschedule(deps: Deps) -> str:
     job_id = ""
+    cron_error: ApiError | None = None
     try:
         jobs = _cron(deps)
         old = _job_to_switch(jobs, deps)
@@ -1594,14 +1675,32 @@ def unschedule(deps: Deps) -> str:
             job_id = str(old["id"])
             _forget_job_id(deps)
     except ApiError as exc:
-        return _shown(deps, fail(exc.code, exc.message, exc.next_step))
+        cron_error = exc
     except Exception as exc:
-        return fail(
+        cron_error = ApiError(
             "no_cron",
-            f"Could not remove the job ({type(exc).__name__}).",
-            f"Use {hermes_cron('list')} to see it, {hermes_cron('status')} to inspect it, then {hermes_cron('remove')}, or hermes switchbot-control unschedule.",
+            f"Could not remove the job ({type(exc).__name__}: {exc}).",
+            next_step=(
+                f"Use {hermes_cron('list')} to see it, {hermes_cron('status')} to inspect it, "
+                f"then {hermes_cron('remove')}, or hermes switchbot-control unschedule."
+            ),
         )
+    path = watch_script_path()
+    script_existed = path is not None and path.is_file()
     script_problem = remove_watch_script()
+    if cron_error is not None:
+        message = cron_error.message
+        step = cron_error.next_step
+        if script_problem:
+            message = f"{message} {script_problem}"
+            step = f"{step} The watch script is still there."
+        elif script_existed:
+            message = f"{message} The watch script was removed."
+            step = f"{step} The cron job was not removed."
+        else:
+            message = f"{message} The watch script was already absent."
+            step = f"{step} The cron job was not removed."
+        return _shown(deps, fail(cron_error.code, message, step))
     if script_problem:
         kept = f" Removed cron job {job_id}." if job_id else ""
         return fail("no_cron", script_problem + kept, "usage.json, watch.json, and watch_fail.json were left in place.")
