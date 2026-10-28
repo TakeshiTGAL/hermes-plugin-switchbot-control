@@ -1084,7 +1084,7 @@ def test_public_text_matches_the_acceptance_table():
     assert "manifest_version: 2" in plugin
     assert 'requires_hermes: ">=0.21.6"' in plugin
     assert "license: MIT" in plugin
-    assert "version: 0.1.7" in plugin
+    assert "version: 0.1.8" in plugin
     assert "python_dependencies" not in plugin
     tree = ast.parse(init)
     slashes = [node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "_slash"]

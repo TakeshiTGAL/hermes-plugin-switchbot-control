@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8
+
+On the switchbot-control cron job, pre_tool_call allows switchbot_devices, switchbot_watch, tool_search, tool_describe, and tool_call, and blocks every other tool. Another cron job and a chat stay unchanged. switchbot_command on any cron turn is still refused before a request, even after always. The cron prompt tells the model to call switchbot_watch, and to find it with tool_search and call it through tool_call when it is not in the tool list. It does not contain [SILENT] or "Do not search". switchbot_watch notices meters, contact sensors, and plugs.
+
 ## 0.1.7
 
 On the switchbot-control cron job, pre_tool_call blocks every tool except switchbot_devices and switchbot_watch. Another cron job and a chat stay unchanged. switchbot_command on any cron turn is still refused before a request, even after always. Schedule saves the job id from hermes cron create under the profile plugin-data directory, so a renamed job with that id is still that watch. hermes cron create still has no per-job toolset flag, so the job uses the profile cron toolsets.

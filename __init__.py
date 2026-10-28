@@ -92,7 +92,7 @@ def register(ctx) -> None:
                 "SwitchBot account: list devices and their status. "
                 "Pass device_id to also read that device's status. "
                 "An empty status body is not reported as a device state. Does not send a command. "
-                "List the home devices. A meter is the room temperature sensor."
+                "List the home devices and infrared remotes. A meter is the room temperature sensor."
             ),
             "parameters": {
                 "type": "object",
@@ -168,7 +168,7 @@ def register(ctx) -> None:
                 "and reports contact openState or the plain Plug power field only after it changes. "
                 "It does not report Plug Mini on or off. Does not send a command. Takes no arguments. "
                 "A chat, slash, or CLI check does not update the cron watch. Only a cron turn writes watch.json and watch_fail.json. "
-                "A contact sensor and an infrared remote are devices this watch can notice."
+                "This watch notices meters, contact sensors, and plugs."
             ),
             "parameters": {"type": "object", "properties": {}},
         },
@@ -219,7 +219,7 @@ def register(ctx) -> None:
         subs.add_parser("watch", help="Compare meters, contacts, and plugs. Does not send a command.")
         scheduled = subs.add_parser(
             "schedule",
-            help="Create a cron job with hermes cron create. Its prompt calls switchbot_watch only. A cron turn cannot send a command, even after always.",
+            help="Create a cron job with hermes cron create. Its prompt calls switchbot_watch, or finds it with tool_search and calls it through tool_call. A cron turn cannot send a command, even after always.",
         )
         scheduled.add_argument("--deliver", default="", help="telegram, discord, slack, local, or platform:chat_id. Required.")
         scheduled.add_argument("--schedule", default=DEFAULT_SCHEDULE, help="No faster than the daily cap allows.")

@@ -286,8 +286,10 @@ def test_schedule_refuses_a_fast_cron_and_keeps_state_on_unschedule(tmp_path):
 
         def create_job(self, **kwargs):
             made["job"] = {"id": "job1", "name": kwargs["name"], "schedule_display": kwargs["schedule"]}
-            assert "Do not call switchbot_command" in kwargs["prompt"]
             assert "switchbot_watch" in kwargs["prompt"]
+            assert "If it is not in your tool list, find it with tool_search and call it through tool_call." in kwargs["prompt"]
+            assert "Do not search" not in kwargs["prompt"]
+            assert "[SILENT]" not in kwargs["prompt"]
             assert kwargs.get("enabled_toolsets") == ["switchbot_control"]
             return made["job"]
 

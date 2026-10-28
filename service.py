@@ -78,16 +78,22 @@ TOOLSET = "switchbot_control"
 COMMAND_TOOLSET = "switchbot_control_command"
 JOB_NAME = "switchbot-control"
 WATCH_TOOLS = frozenset({"switchbot_devices", "switchbot_watch"})
+# switchbot_command stays out of this set so a cron turn still hits the unattended refusal.
+_WATCH_PASS = WATCH_TOOLS | frozenset({"tool_search", "tool_describe", "tool_call"})
 WATCH_ONLY = (
     "BLOCKED: this cron run is the switchbot-control job. "
-    "Only switchbot_devices and switchbot_watch may run. Other tools are blocked before they run."
+    "Only switchbot_devices and switchbot_watch may run. "
+    "tool_search, tool_describe, and tool_call may run so the model can reach them. "
+    "Other tools are blocked before they run."
 )
 DEFAULT_SCHEDULE = "*/5 * * * *"
 CRON_PROMPT = (
-    "Call the switchbot_watch tool with no arguments. "
-    "Do not call switchbot_command. Do not turn devices on or off, press a bot, move a curtain, or lock or unlock anything. "
-    "If the tool result has notify true, reply with its message field and nothing else. "
-    "If notify is false, reply with [SILENT]."
+    "Use tool_search with the queries switchbot_control:switchbot_watch and switchbot_control:switchbot_devices. "
+    "Then call tool_call so that its calls entry names switchbot_watch with an empty arguments object. "
+    "Do not reply until switchbot_watch has returned. "
+    "Call switchbot_watch with no arguments. "
+    "If it is not in your tool list, find it with tool_search and call it through tool_call. "
+    "Do not call switchbot_command."
 )
 _READING_KEYS = ("temperature", "humidity", "openState", "power", "weight", "electricCurrent", "voltage")
 FAILURE_REMIND_SECONDS = 24 * 3600
@@ -925,11 +931,12 @@ def on_pre_tool_call(tool_name: str = "", args: dict | None = None, **kwargs: An
     """Approve one command after the same preview the handler will check. Reads stay silent.
 
     A list GET may run so the line can name the device. The command POST does not.
-    On this plugin's watch cron, every tool except switchbot_devices and switchbot_watch is blocked.
+    On this plugin's watch cron, every tool except switchbot_devices, switchbot_watch,
+    tool_search, tool_describe, and tool_call is blocked.
     switchbot_command still falls through to the unattended refusal below.
     Any other cron job, and any chat, keeps the previous return for that tool.
     """
-    if our_watch_cron() and tool_name not in WATCH_TOOLS and tool_name != "switchbot_command":
+    if our_watch_cron() and tool_name not in _WATCH_PASS and tool_name != "switchbot_command":
         return {"action": "block", "message": WATCH_ONLY}
     if tool_name != "switchbot_command":
         return None
@@ -1227,7 +1234,8 @@ def _cron(deps: Deps):
             f"Hermes cron is not available ({type(exc).__name__}).",
             next_step=(
                 f"Create the job with {hermes_cron('create')}. "
-                "Point the prompt at switchbot_watch only. A cron turn cannot send switchbot_command, even after always. "
+                "Point the prompt at switchbot_watch. If it is not in the tool list, find it with tool_search and call it through tool_call. "
+                "A cron turn cannot send switchbot_command, even after always. "
                 "No faster than the cap allows."
             ),
         ) from None
@@ -1412,10 +1420,10 @@ def schedule(deps: Deps, when: str = DEFAULT_SCHEDULE, deliver: str = "") -> str
         "moved": False,
         "message": (
             f"Scheduled {JOB_NAME} ({created.get('schedule_display') or when}). Results are {where} "
-            "The prompt tells the job to call switchbot_watch only. "
+            "The prompt tells the job to call switchbot_watch, and to find it with tool_search and call it through tool_call when it is not in the tool list. "
             "hermes cron create has no per-job toolset flag, so the job uses the profile's cron toolsets. "
             "switchbot_command is a separate toolset. A cron turn hides it and cannot send it, even after always. "
-            "On the switchbot-control cron job, pre_tool_call blocks every tool except switchbot_devices and switchbot_watch, while another cron job and a chat stay unchanged. "
+            "On the switchbot-control cron job, pre_tool_call allows switchbot_devices, switchbot_watch, tool_search, tool_describe, and tool_call, and blocks every other tool, while another cron job and a chat stay unchanged. "
             "Each slot that runs is at least one model turn, and a turn that calls a tool makes two or more model requests. "
             "The default every 5 minutes is 288 slots per day, and the prompt asks each one to call switchbot_watch, so 576 or more model requests a day. "
             "If a run is still going, Hermes skips the next slot, so a slow watch is not 288 turns. "

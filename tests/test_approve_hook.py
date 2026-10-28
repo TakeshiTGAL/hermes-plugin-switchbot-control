@@ -571,3 +571,113 @@ def test_watch_cron_blocks_other_tools_and_leaves_other_jobs_alone(hermes, monke
         assert chat is None
     finally:
         bind_cron_reader(previous)
+
+
+def test_watch_cron_lets_the_bridge_through_and_blocks_the_inner_tool(hermes, monkeypatch):
+    """Own cron: bridge names pass, terminal is blocked, another cron and a chat are not.
+
+    handle_function_call of tool_call peels a deferred tool to its inner name before
+    the hook. terminal is not deferred, so that call is refused before the hook and
+    the handler does not run. switchbot_watch is deferred and runs.
+    """
+    import model_tools
+    from cron.execution_identity import current_cron_execution, enter_cron_execution, exit_cron_execution
+    from tools.registry import registry
+
+    import service
+    saved_reader = service._cron_reader
+    bind_cron_reader(current_cron_execution)
+    monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+    monkeypatch.delenv("HERMES_PLUGIN_HOST_PROCESS", raising=False)
+
+    def _hook(name, args=None):
+        message, _modified = hermes._dispatch_pre_tool_call_hooks(
+            name, args or {}, session_id="s1", task_id="t1",
+        )
+        return message
+
+    def _enter(job_id: str, name: str):
+        return enter_cron_execution(
+            {"id": job_id, "name": name},
+            "exec-" + job_id,
+            {"source": "builtin"},
+        )
+
+    try:
+        token = _enter("watch-job", "switchbot-control")
+        try:
+            assert _hook("tool_call", {"calls": [{"name": "switchbot_watch", "arguments": {}}]}) is None
+            assert _hook("tool_search", {"queries": ["switchbot_watch"]}) is None
+            assert _hook("tool_describe", {"names": ["switchbot_watch"]}) is None
+            terminal = _hook("terminal", {"command": "id"})
+            watch = hermes._get_pre_tool_call_directive_details("switchbot_watch", {})
+        finally:
+            exit_cron_execution(token)
+        assert terminal and "BLOCKED" in terminal and "switchbot_watch" in terminal
+        assert watch.action is None
+
+        other = _enter("note-job", "daily-note")
+        try:
+            left = _hook("terminal", {"command": "id"})
+        finally:
+            exit_cron_execution(other)
+        assert left is None
+        assert _hook("terminal", {"command": "id"}) is None
+
+        called = []
+
+        def _watch(args, **_kwargs):
+            called.append("switchbot_watch")
+            return json.dumps({"ok": True, "tool": "switchbot_watch"})
+
+        def _other(args, **_kwargs):
+            called.append("other_plugin_tool")
+            return json.dumps({"ok": True, "tool": "other_plugin_tool"})
+
+        def _schema(name):
+            return {
+                "name": name,
+                "description": name + " bridge probe.",
+                "parameters": {"type": "object", "properties": {}},
+            }
+
+        registry.register(
+            name="switchbot_watch", toolset="switchbot_control",
+            schema=_schema("switchbot_watch"), handler=_watch, override=True,
+        )
+        registry.register(
+            name="other_plugin_tool", toolset="other_plugin",
+            schema=_schema("other_plugin_tool"), handler=_other, override=True,
+        )
+        inner = _enter("watch-job", "switchbot-control")
+        try:
+            terminal_result = model_tools.handle_function_call(
+                "tool_call",
+                {"calls": [{"name": "terminal", "arguments": {"command": "true"}}]},
+                session_id="s1",
+                task_id="t1",
+            )
+            other_result = model_tools.handle_function_call(
+                "tool_call",
+                {"calls": [{"name": "other_plugin_tool", "arguments": {}}]},
+                session_id="s1",
+                task_id="t1",
+            )
+            own_result = model_tools.handle_function_call(
+                "tool_call",
+                {"calls": [{"name": "switchbot_watch", "arguments": {}}]},
+                session_id="s1",
+                task_id="t1",
+            )
+        finally:
+            exit_cron_execution(inner)
+            registry.deregister("switchbot_watch")
+            registry.deregister("other_plugin_tool")
+        assert "terminal" not in called
+        assert "directly-listed" in str(terminal_result)
+        assert "other_plugin_tool" not in called
+        assert "BLOCKED" in str(other_result)
+        assert called == ["switchbot_watch"]
+        assert "switchbot_watch" in str(own_result)
+    finally:
+        bind_cron_reader(saved_reader)
