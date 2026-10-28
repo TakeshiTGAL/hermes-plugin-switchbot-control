@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6
+
+The watch cron prompt tells a quiet tick to reply with `[SILENT]`. Unschedule, when no job is left, says that no cron job was found.
+
 ## 0.1.5
 
 A cron job, `hermes -q`, and a webhook no longer send a SwitchBot command after always. Hermes applies a stored always before its own unattended denial, so this plugin refuses those turns before the request. Lock and door commands ask every time, so always does not cover the next one. Scheduling uses the `hermes cron` command instead of `cron.jobs`.

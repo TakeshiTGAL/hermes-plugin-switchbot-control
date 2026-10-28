@@ -82,7 +82,7 @@ CRON_PROMPT = (
     "Call the switchbot_watch tool with no arguments. "
     "Do not call switchbot_command. Do not turn devices on or off, press a bot, move a curtain, or lock or unlock anything. "
     "If the tool result has notify true, reply with its message field and nothing else. "
-    "If notify is false, reply with NO_REPLY."
+    "If notify is false, reply with [SILENT]."
 )
 _READING_KEYS = ("temperature", "humidity", "openState", "power", "weight", "electricCurrent", "voltage")
 FAILURE_REMIND_SECONDS = 24 * 3600
@@ -1350,7 +1350,7 @@ def unschedule(deps: Deps) -> str:
         jobs = _cron(deps)
         old = next((job for job in jobs.list_jobs(include_disabled=True) if job.get("name") == JOB_NAME), None)
         if not old:
-            return dumps({"ok": True, "moved": False, "message": "switchbot-control is not scheduled. usage.json, watch.json, and watch_fail.json were left in place."})
+            return dumps({"ok": True, "moved": False, "message": "switchbot-control is not scheduled. No cron job was found. usage.json, watch.json, and watch_fail.json were left in place."})
         jobs.remove_job(old["id"])
     except ApiError as exc:
         return _shown(deps, fail(exc.code, exc.message, exc.next_step))
