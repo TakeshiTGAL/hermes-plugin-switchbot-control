@@ -7,11 +7,13 @@ import os
 def register(ctx) -> None:
     if __package__:
         from .service import (
+            COMMAND_TOOLSET,
             DEFAULT_SCHEDULE,
             TOOLSET,
             bind_cron_reader,
             bind_deps_getter,
             command,
+            command_available,
             remember_profile_name,
             deps_from_config,
             devices,
@@ -23,11 +25,13 @@ def register(ctx) -> None:
         )
     else:
         from service import (
+            COMMAND_TOOLSET,
             DEFAULT_SCHEDULE,
             TOOLSET,
             bind_cron_reader,
             bind_deps_getter,
             command,
+            command_available,
             remember_profile_name,
             deps_from_config,
             devices,
@@ -103,20 +107,27 @@ def register(ctx) -> None:
         handler=_devices,
         emoji="🏠",
     )
+    try:
+        from tools.registry import no_cache_check_fn
+
+        command_check = no_cache_check_fn(command_available)
+    except Exception:
+        command_check = command_available
     ctx.register_tool(
         name="switchbot_command",
-        toolset=TOOLSET,
+        toolset=COMMAND_TOOLSET,
+        check_fn=command_check,
         schema={
             "name": "switchbot_command",
             "description": (
                 "SwitchBot: send one command to a named device. "
                 "Send one whitelisted SwitchBot command. Hermes shows one pre_tool_call line and asks before the POST. "
-                "always applies only to this same device id, command, and parameter. The device name and the device type are not part of that key. "
+                "In an interactive chat, always applies only to this same device id, command, and parameter. "
+                "The device name and the device type are not part of that key. "
                 "lock, unlock, and deadbolt, and lock, keypad, garage, or door device types, "
-                "are refused unless safety_devices is enabled, and still ask for approval. "
-                "Hermes yolo and approvals off skip that prompt. "
-                "Cron, single-query, and unattended follow Hermes and default to deny. "
-                "A plugins.isolation host process refuses the move. "
+                "are refused unless safety_devices is enabled, and then ask every time. "
+                "Hermes yolo and approvals off skip that prompt only when a person can answer. "
+                "Cron, hermes -q, webhook, and a plugins.isolation host process refuse the command, even after always. "
                 "The API accepted the command only when the response is HTTP 200, statusCode 100, and message success. "
                 "That does not mean the device was observed to move. "
                 "Control a smart home device: turn a light or a plug on or off, turn an air conditioner off, or open the curtains. "
@@ -208,7 +219,7 @@ def register(ctx) -> None:
         subs.add_parser("watch", help="Compare meters, contacts, and plugs. Does not send a command.")
         scheduled = subs.add_parser(
             "schedule",
-            help="Create a cron job whose prompt calls switchbot_watch only. The toolset still includes switchbot_command. Cron cannot send a command.",
+            help="Create a cron job with hermes cron create. Its prompt calls switchbot_watch only. A cron turn cannot send a command, even after always.",
         )
         scheduled.add_argument("--deliver", default="", help="telegram, discord, slack, local, or platform:chat_id. Required.")
         scheduled.add_argument("--schedule", default=DEFAULT_SCHEDULE, help="No faster than the daily cap allows.")
@@ -249,8 +260,8 @@ def register(ctx) -> None:
         logging.getLogger(__name__).warning("switchbot skill was not registered", exc_info=True)
 
     bind_deps_getter(_deps)
-    if hasattr(ctx, "current_cron_execution"):
-        bind_cron_reader(ctx.current_cron_execution)
+    # Hermes before 0.21.6 has no public cron mark. Commands then rely on the session flags.
+    bind_cron_reader(getattr(ctx, "current_cron_execution", None))
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
 
 

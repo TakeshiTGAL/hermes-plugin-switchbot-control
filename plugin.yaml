@@ -1,17 +1,19 @@
 name: switchbot-control
-version: 0.1.4
+version: 0.1.5
 manifest_version: 2
 requires_hermes: ">=0.21.6"
 description: >-
   Built on the SwitchBot OpenAPI v1.1. Lists devices and infrared remotes,
   reads a device status, and sends only a fixed list of commands after
-  one pre_tool_call approve line. Hermes shows it. yolo and approvals off
-  skip the prompt. cron, single-query, and unattended sessions default to
-  deny. Lock, unlock, deadbolt, and lock, keypad, garage, or door
-  device types stay off unless safety_devices is enabled. A cron watch reports
+  one pre_tool_call approve line. Hermes shows it. In an interactive chat,
+  yolo and approvals off skip the prompt, and always covers only the same
+  device id, command, and parameter. cron, hermes -q, and webhook refuse
+  the command even after always. Lock, unlock, deadbolt, and lock, keypad,
+  garage, or door device types stay off unless safety_devices is enabled,
+  and then each of those commands asks again. A cron watch reports
   meter thresholds, contact changes, and the plain Plug power field.
-  It does not report Plug Mini on or off, and it does not send commands.
-  This plugin does not use Home Assistant or BLE.
+  It does not report Plug Mini on or off. A command can still turn a Plug Mini
+  on or off. This plugin does not use Home Assistant or BLE.
   The first call is switchbot_devices with no arguments. It lists the account and does not send a command.
 author: TakeshiTGAL
 license: MIT
@@ -42,10 +44,8 @@ config_schema:
     description: >-
       Off by default. When false, lock, unlock, deadbolt, and any device whose
       type is a lock, keypad, garage, or door are refused before a command is sent.
-      When true, those commands still ask Hermes for approval.
-      Session and always cover only that same device id, command, and parameter.
-      A different plan asks again. Lock and door commands are not a narrower key.
-      A tool argument cannot turn this on.
+      When true, each of those commands asks again. always does not cover the
+      next lock or door command. A tool argument cannot turn this on.
   daily_cap:
     type: int
     default: 10000

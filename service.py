@@ -36,7 +36,10 @@ if __package__:
         plugin_data_dir,
         reason_fits,
         remember_command,
+        single_use_rule_key,
         take_command,
+        unattended_reason,
+        unattended_refusal,
     )
 else:
     from client import ApiError, SwitchBot, redact
@@ -64,10 +67,15 @@ else:
         plugin_data_dir,
         reason_fits,
         remember_command,
+        single_use_rule_key,
         take_command,
+        unattended_reason,
+        unattended_refusal,
     )
 
 TOOLSET = "switchbot_control"
+# The sender is its own toolset, so a surface can keep the reads and drop the command.
+COMMAND_TOOLSET = "switchbot_control_command"
 JOB_NAME = "switchbot-control"
 DEFAULT_SCHEDULE = "*/5 * * * *"
 CRON_PROMPT = (
@@ -515,7 +523,7 @@ def command_plan(deps: Deps, args: dict) -> str | dict[str, str]:
         return fail(
             "safety_off",
             f"'{command_name}' is a lock or door command, and safety_devices is off.",
-            "Leave it off unless you intend to allow it. When it is on, session and always cover only that same device id, command, and parameter. Nothing was sent.",
+            "Leave it off unless you intend to allow it. When it is on, each lock or door command asks again. always does not cover the next one. Nothing was sent.",
         )
     if os.environ.get("HERMES_PLUGIN_HOST_PROCESS") == "1":
         return fail(
@@ -546,7 +554,7 @@ def command_plan(deps: Deps, args: dict) -> str | dict[str, str]:
         return fail(
             "safety_off",
             f"'{device_type}' is a lock, keypad, garage, or door, and safety_devices is off.",
-            "No command was sent. When the flag is on, session and always cover only that same device id, command, and parameter.",
+            "No command was sent. When the flag is on, each lock or door command asks again. always does not cover the next one.",
         )
     text = approval_question(
         device_id,
@@ -568,6 +576,9 @@ def command_plan(deps: Deps, args: dict) -> str | dict[str, str]:
 
 def command(deps: Deps, args: dict, **kwargs: Any) -> str:
     raw = dict(args or {})
+    closed = _closed_turn()
+    if closed:
+        return closed
     planned = command_plan(deps, raw)
     if isinstance(planned, str):
         return planned
@@ -805,6 +816,35 @@ def bind_cron_reader(reader: Callable[[], Any] | None) -> None:
     _cron_reader = reader
 
 
+def unattended() -> str | None:
+    """A phrase for this turn, ``plugin_host``, or None when a person can be asked."""
+    return unattended_reason(_cron_reader)
+
+
+def _closed_turn() -> str | None:
+    """JSON refusal before any SwitchBot HTTP, or None."""
+    reason = unattended()
+    if reason == "plugin_host":
+        return fail(
+            "host_isolation",
+            "Commands are refused while HERMES_PLUGIN_HOST_PROCESS is 1. Nothing was sent.",
+            "Set plugins.isolation to in_process. A watch in this process also fails, because the cron mark is not visible. No API call was made.",
+        )
+    if reason:
+        return fail(
+            "unattended",
+            unattended_refusal(reason),
+            "Ask for the command in an interactive chat. Nothing was sent.",
+            retryable=False,
+        )
+    return None
+
+
+def command_available() -> bool:
+    """check_fn for switchbot_command. Hidden on cron, hermes -q, webhook, and the plugin host."""
+    return unattended() is None
+
+
 def bind_deps_getter(getter: Callable[[], Deps] | None) -> None:
     global _deps_getter
     _deps_getter = getter
@@ -836,6 +876,16 @@ def on_pre_tool_call(tool_name: str = "", args: dict | None = None, **kwargs: An
     if tool_name != "switchbot_command":
         return None
     clear_stash((str(kwargs.get("session_id") or ""), str(kwargs.get("task_id") or "")))
+    # Hermes reads a stored always before its cron, -q, and unattended refusals.
+    # block is resolved before that gate, so the command is not sent.
+    reason = unattended()
+    if reason == "plugin_host":
+        return {
+            "action": "block",
+            "message": "BLOCKED: commands are refused while HERMES_PLUGIN_HOST_PROCESS is 1. Nothing was sent.",
+        }
+    if reason:
+        return {"action": "block", "message": unattended_refusal(reason)}
     payload = dict(args) if isinstance(args, dict) else {}
     if set(payload) - {"device_id", "command", "parameter"}:
         return None
@@ -874,13 +924,12 @@ def on_pre_tool_call(tool_name: str = "", args: dict | None = None, **kwargs: An
         (str(kwargs.get("session_id") or ""), str(kwargs.get("task_id") or "")),
         (planned["device_id"], planned["command_name"], planned["command_parameter"], text),
     )
-    return {
-        "action": "approve",
-        "message": text,
-        "rule_key": one_call_rule_key(
-            planned["device_id"], planned["command_name"], planned["command_parameter"],
-        ),
-    }
+    plan = (planned["device_id"], planned["command_name"], planned["command_parameter"])
+    # Lock and door plans ask every time. always then cannot skip the next call.
+    # one_call_rule_key is a hashlib.sha256 digest. single_use_rule_key appends a uuid.
+    lock_or_door = planned["command_name"] in SAFETY_COMMANDS or is_safety_type(planned["device_type"])
+    rule_key = single_use_rule_key(*plan) if lock_or_door else one_call_rule_key(*plan)
+    return {"action": "approve", "message": text, "rule_key": rule_key}
 
 
 def _is_cron_turn() -> bool:
@@ -1104,18 +1153,23 @@ def watch(deps: Deps, args: dict, *, advance: bool = True) -> str:
 
 
 def _cron(deps: Deps):
+    """The public ``hermes cron`` command, as a child process."""
     if deps.cron_module is not None:
         return deps.cron_module
     try:
-        from cron import jobs
-        return jobs
+        if __package__:
+            from .cron_cli import PublicCron
+        else:
+            import cron_cli
+            PublicCron = cron_cli.PublicCron
+        return PublicCron(_profile_name())
     except Exception as exc:
         raise ApiError(
             "no_cron",
             f"Hermes cron is not available ({type(exc).__name__}).",
             next_step=(
                 f"Create the job with {hermes_cron('create')}. "
-                "Point the prompt at switchbot_watch only. The toolset still includes switchbot_command, and cron cannot send it. "
+                "Point the prompt at switchbot_watch only. A cron turn cannot send switchbot_command, even after always. "
                 "No faster than the cap allows."
             ),
         ) from None
@@ -1271,7 +1325,9 @@ def schedule(deps: Deps, when: str = DEFAULT_SCHEDULE, deliver: str = "") -> str
         "moved": False,
         "message": (
             f"Scheduled {JOB_NAME} ({created.get('schedule_display') or when}). Results are {where} "
-            "The prompt tells the job to call switchbot_watch only. The toolset still includes switchbot_command, and a cron context cannot send a command. "
+            "The prompt tells the job to call switchbot_watch only. "
+            "hermes cron create has no per-job toolset flag, so the job uses the profile's cron toolsets. "
+            "switchbot_command is a separate toolset. A cron turn hides it and cannot send it, even after always. "
             "Each slot that runs is at least one model turn, and a turn that calls a tool makes two or more model requests. "
             "The default every 5 minutes is 288 slots per day, and the prompt asks each one to call switchbot_watch, so 576 or more model requests a day. "
             "If a run is still going, Hermes skips the next slot, so a slow watch is not 288 turns. "

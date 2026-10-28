@@ -300,3 +300,195 @@ def test_register_installs_the_hook():
     hooked = ctx.hooks.get("pre_tool_call") or []
     assert len(hooked) == 1
     assert hooked[0].__name__ == "on_pre_tool_call"
+
+
+def _drive(monkeypatch, plugin):
+    import model_tools
+
+    def execute(_name, function_args, _original, ids, **_kwargs):
+        return command(
+            plugin,
+            function_args,
+            session_id=getattr(ids, "session_id", "") or "",
+            task_id=getattr(ids, "task_id", "") or "",
+        )
+
+    monkeypatch.setattr(model_tools, "_execute_tool", execute)
+    return model_tools
+
+
+def test_always_then_cron_webhook_and_query_send_nothing(hermes, tmp_path, monkeypatch):
+    """The public dispatcher. always is stored, then cron, -q, and webhook post nothing."""
+    import contextvars
+
+    from tools.terminal_tool import set_approval_callback
+
+    router = NamedRouter("Coffee")
+    plugin = _plugin(tmp_path, router)
+    model_tools = _drive(monkeypatch, plugin)
+    monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+    for name in ("HERMES_CRON_SESSION", "HERMES_SINGLE_QUERY_SESSION", "HERMES_SESSION_PLATFORM"):
+        monkeypatch.delenv(name, raising=False)
+    set_approval_callback(lambda *_args, **_kwargs: "always")
+    try:
+        first = model_tools.handle_function_call(
+            "switchbot_command", {"device_id": "BOT1", "command": "turnOn"},
+            session_id="s1", task_id="t1",
+        )
+        assert "BLOCKED" not in str(first)
+        sent = len(_posts(router))
+        assert sent >= 1
+        for env_name, env_value in (
+            ("HERMES_CRON_SESSION", "1"),
+            ("HERMES_SINGLE_QUERY_SESSION", "1"),
+            ("HERMES_SESSION_PLATFORM", "webhook"),
+        ):
+            monkeypatch.setenv(env_name, env_value)
+            blocked = model_tools.handle_function_call(
+                "switchbot_command", {"device_id": "BOT1", "command": "turnOn"},
+                session_id="s1", task_id="t1",
+            )
+            monkeypatch.delenv(env_name, raising=False)
+            assert "BLOCKED" in str(blocked)
+            assert len(_posts(router)) == sent
+        # The platform mark lives on a ContextVar. The process environment stays empty.
+        platform = contextvars.ContextVar("HERMES_SESSION_PLATFORM")
+        token = platform.set("webhook")
+        try:
+            assert os.environ.get("HERMES_SESSION_PLATFORM") in (None, "")
+            blocked = model_tools.handle_function_call(
+                "switchbot_command", {"device_id": "BOT1", "command": "turnOn"},
+                session_id="s1", task_id="t1",
+            )
+        finally:
+            platform.reset(token)
+        assert "BLOCKED" in str(blocked)
+        assert len(_posts(router)) == sent
+        set_approval_callback(lambda *_args, **_kwargs: "deny")
+        other = model_tools.handle_function_call(
+            "switchbot_command", {"device_id": "BOT1", "command": "turnOff"},
+            session_id="s1", task_id="t1",
+        )
+        assert "BLOCKED" in str(other)
+        assert len(_posts(router)) == sent
+    finally:
+        set_approval_callback(None)
+
+
+def test_lock_unlock_always_does_not_cover_the_next_call(hermes, tmp_path, monkeypatch):
+    from tools.terminal_tool import set_approval_callback
+
+    router = Router()
+    router.add("/commands", 200, COMMAND_OK)
+    router.add("/v1.1/devices", 200, {
+        "statusCode": 100,
+        "message": "success",
+        "body": {
+            "deviceList": [{"deviceId": "LOCK1", "deviceType": "Smart Lock", "deviceName": "Front"}],
+            "infraredRemoteList": [],
+        },
+    })
+    plugin = deps(tmp_path, router, approver=None, safety_devices=True)
+    bind_deps_getter(lambda: plugin)
+    model_tools = _drive(monkeypatch, plugin)
+    monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+    monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+    set_approval_callback(lambda *_args, **_kwargs: "always")
+    args = {"device_id": "LOCK1", "command": "unlock"}
+    try:
+        first_key = on_pre_tool_call("switchbot_command", args, session_id="s1", task_id="t1")["rule_key"]
+        safety._STASH.clear()
+        opened = model_tools.handle_function_call(
+            "switchbot_command", args, session_id="s1", task_id="t1",
+        )
+        assert "BLOCKED" not in str(opened)
+        assert len(_posts(router)) == 1
+        set_approval_callback(lambda *_args, **_kwargs: "deny")
+        second_key = on_pre_tool_call("switchbot_command", args, session_id="s1", task_id="t2")["rule_key"]
+        safety._STASH.clear()
+        assert second_key != first_key
+        again = model_tools.handle_function_call(
+            "switchbot_command", args, session_id="s1", task_id="t2",
+        )
+        assert "BLOCKED" in str(again)
+        assert len(_posts(router)) == 1
+        import contextvars
+        platform = contextvars.ContextVar("HERMES_SESSION_PLATFORM")
+        token = platform.set("webhook")
+        try:
+            hooked = model_tools.handle_function_call(
+                "switchbot_command", args, session_id="s1", task_id="t3",
+            )
+        finally:
+            platform.reset(token)
+        assert "BLOCKED" in str(hooked)
+        assert "even after always" in str(hooked)
+        assert len(_posts(router)) == 1
+    finally:
+        set_approval_callback(None)
+
+
+def test_another_plugin_block_sends_nothing(hermes, tmp_path, monkeypatch):
+    router = NamedRouter("Coffee")
+    plugin = _plugin(tmp_path, router)
+    model_tools = _drive(monkeypatch, plugin)
+    monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+
+    def veto(**_kwargs):
+        return {"action": "block", "message": "BLOCKED: another plugin refused this call."}
+
+    hermes.get_plugin_manager()._hooks["pre_tool_call"].append(veto)
+    blocked = model_tools.handle_function_call(
+        "switchbot_command", {"device_id": "BOT1", "command": "turnOn"},
+        session_id="s1", task_id="t1",
+    )
+    assert "another plugin" in str(blocked)
+    assert _posts(router) == []
+
+
+def test_yolo_and_approvals_off_send_in_chat_and_not_on_cron(hermes, tmp_path, monkeypatch):
+    from tools.approval import enable_session_yolo, get_current_session_key
+    from tools.terminal_tool import set_approval_callback
+
+    router = NamedRouter("Coffee")
+    plugin = _plugin(tmp_path, router)
+    model_tools = _drive(monkeypatch, plugin)
+    monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+    monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+    # deny is the backstop so a missed bypass cannot wait on a prompt.
+    set_approval_callback(lambda *_args, **_kwargs: "deny")
+    enable_session_yolo(get_current_session_key())
+    try:
+        sent = model_tools.handle_function_call(
+            "switchbot_command", {"device_id": "BOT1", "command": "turnOn"},
+            session_id="s1", task_id="t1",
+        )
+        assert "BLOCKED" not in str(sent)
+        assert len(_posts(router)) >= 1
+        count = len(_posts(router))
+        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+        blocked = model_tools.handle_function_call(
+            "switchbot_command", {"device_id": "BOT1", "command": "turnOn"},
+            session_id="s1", task_id="t1",
+        )
+        assert "BLOCKED" in str(blocked)
+        assert len(_posts(router)) == count
+
+        monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+        (tmp_path / "config.yaml").write_text("approvals:\n  mode: off\n", encoding="utf-8")
+        off = model_tools.handle_function_call(
+            "switchbot_command", {"device_id": "BOT1", "command": "turnOff"},
+            session_id="s1", task_id="t-off",
+        )
+        assert "BLOCKED" not in str(off)
+        # NamedRouter records a POST once itself and once in Router.__call__.
+        assert len(_posts(router)) == count * 2
+        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+        still = model_tools.handle_function_call(
+            "switchbot_command", {"device_id": "BOT1", "command": "turnOff"},
+            session_id="s1", task_id="t-off",
+        )
+        assert "BLOCKED" in str(still)
+        assert len(_posts(router)) == count * 2
+    finally:
+        set_approval_callback(None)

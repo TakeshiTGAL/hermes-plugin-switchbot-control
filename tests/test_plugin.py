@@ -288,6 +288,7 @@ def test_schedule_refuses_a_fast_cron_and_keeps_state_on_unschedule(tmp_path):
             made["job"] = {"id": "job1", "name": kwargs["name"], "schedule_display": kwargs["schedule"]}
             assert "Do not call switchbot_command" in kwargs["prompt"]
             assert "switchbot_watch" in kwargs["prompt"]
+            assert kwargs.get("enabled_toolsets") == ["switchbot_control"]
             return made["job"]
 
         def remove_job(self, job_id):
@@ -486,7 +487,8 @@ def test_unstaged_or_raising_approval_sends_no_command(tmp_path, monkeypatch):
     assert not any(call["method"] == "POST" for call in router.calls)
 
 
-def test_same_unlock_reuses_the_rule_key(tmp_path):
+def test_each_unlock_gets_its_own_rule_key(tmp_path):
+    """always on a lock or door covers that one call only."""
     router = Router()
     router.add("/commands", 200, COMMAND_OK)
     router.add("/v1.1/devices", 200, {
@@ -505,10 +507,10 @@ def test_same_unlock_reuses_the_rule_key(tmp_path):
         keys.append(shown["rule_key"])
         out = json.loads(command(plugin, args))
         assert out["ok"] is True
-    assert keys[0] == keys[1]
-    assert keys[0] != safety.one_call_rule_key("LOCK1", "lock", "default")
-    assert keys[0].startswith("switchbot_command:")
-    assert len(keys[0]) == len("switchbot_command:") + 16
+    digest = safety.one_call_rule_key("LOCK1", "unlock", "default")
+    assert keys[0] != keys[1]
+    assert keys[0].startswith(digest + ":once-")
+    assert keys[1].startswith(digest + ":once-")
     assert "Front" in shown["message"]
     assert "Smart Lock" in shown["message"]
     assert "parameter default" in shown["message"]
@@ -1366,3 +1368,81 @@ def test_set_position_empty_gets_the_range_message():
         message = _prep("setPosition", empty)
         assert isinstance(message, str)
         assert "0,ff,0 through 0,ff,100" in message
+
+
+def test_public_cron_cli_parses_create_list_and_remove(tmp_path, monkeypatch):
+    script = tmp_path / "hermes"
+    script.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$@\" > \"$CRON_ARGV\"\n"
+        "if [ \"$1\" = \"-p\" ]; then shift 2; fi\n"
+        "if [ \"$2\" = \"create\" ]; then\n"
+        "  printf '\\033[32mCreated job: job42\\033[0m\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [ \"$2\" = \"list\" ]; then\n"
+        "  printf '  job42 [active]\\n'\n"
+        "  printf '    Name:       switchbot-control\\n'\n"
+        "  printf '    Schedule:   */5 * * * *\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [ \"$2\" = \"remove\" ]; then\n"
+        "  printf 'Removed job: switchbot-control (job42)\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    argv = tmp_path / "argv.txt"
+    monkeypatch.setenv("HERMES_CRON_BIN", str(script))
+    monkeypatch.setenv("CRON_ARGV", str(argv))
+    from cron_cli import PublicCron
+
+    cron = PublicCron("home")
+    created = cron.create_job(
+        prompt="Call switchbot_watch",
+        schedule="*/5 * * * *",
+        name="switchbot-control",
+        deliver="local",
+        enabled_toolsets=["switchbot_control"],
+    )
+    recorded = argv.read_text(encoding="utf-8")
+    assert created["id"] == "job42"
+    assert "--name" in recorded
+    assert "enabled_toolsets" not in recorded
+    assert recorded.splitlines()[:2] == ["-p", "home"]
+    listed = cron.list_jobs(include_disabled=True)
+    assert listed == [{"id": "job42", "name": "switchbot-control", "schedule_display": "*/5 * * * *"}]
+    cron.remove_job("job42")
+    assert "remove" in argv.read_text(encoding="utf-8")
+
+
+def test_cron_mark_blocks_when_the_process_env_is_empty(tmp_path, monkeypatch):
+    import contextvars
+
+    import service as service_mod
+
+    monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+    service_mod.bind_cron_reader(lambda: object())
+    router = Router()
+    router.add("/commands", 200, COMMAND_OK)
+    router.add("/v1.1/devices", 200, _list([{"deviceId": "BOT1", "deviceType": "Bot", "deviceName": "Coffee"}]))
+    plugin = deps(tmp_path, router, approver=None)
+    try:
+        shown = on_pre_tool_call("switchbot_command", {"device_id": "BOT1", "command": "turnOn"})
+        assert shown["action"] == "block"
+        out = json.loads(command(plugin, {"device_id": "BOT1", "command": "turnOn"}))
+        assert out["error"] == "unattended"
+        assert router.calls == []
+        service_mod.bind_cron_reader(lambda: None)
+        platform = contextvars.ContextVar("HERMES_SESSION_PLATFORM")
+        token = platform.set("msgraph_webhook")
+        try:
+            shown = on_pre_tool_call("switchbot_command", {"device_id": "BOT1", "command": "turnOn"})
+        finally:
+            platform.reset(token)
+        assert shown["action"] == "block"
+        assert router.calls == []
+    finally:
+        service_mod.bind_cron_reader(None)

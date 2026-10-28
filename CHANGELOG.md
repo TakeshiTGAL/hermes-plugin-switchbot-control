@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.5
+
+A cron job, `hermes -q`, and a webhook no longer send a SwitchBot command after always. Hermes applies a stored always before its own unattended denial, so this plugin refuses those turns before the request. Lock and door commands ask every time, so always does not cover the next one. Scheduling uses the `hermes cron` command instead of `cron.jobs`.
+
 ## 0.1.4
 
 The manifest lists the pre_tool_call hook that a device command already registers. Hermes shows that one approve line. Listing devices and the watch still return nothing from the hook.

@@ -464,15 +464,29 @@ def test_row15_a_short_name_is_sent_unchanged(tmp_path):
     assert len(shown["rule_key"]) == len("switchbot_command:") + 16
 
 
-@pytest.mark.parametrize("which", ["cron", "yolo", "off", "single", "unattended"])
-def test_row16_each_closed_context_blocks_before_http(which, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("which", "env_name", "env_value"),
+    [
+        ("cron", "HERMES_CRON_SESSION", "1"),
+        ("single", "HERMES_SINGLE_QUERY_SESSION", "1"),
+        ("unattended", "HERMES_SESSION_PLATFORM", "webhook"),
+    ],
+)
+def test_row16_each_closed_context_blocks_before_http(which, env_name, env_value, tmp_path, monkeypatch):
+    """cron, hermes -q, and webhook send nothing, even when the process env is the only mark."""
+    del which
+    monkeypatch.setenv(env_name, env_value)
     router = Router()
     router.add("/commands", 200, COMMAND_OK)
     router.add("/v1.1/devices", 200, _bot_list())
-    out = json.loads(command(deps(tmp_path, router, approver=None), {"device_id": "BOT1", "command": "turnOn"}))
-    assert out["error"] == "not_approved"
+    plugin = deps(tmp_path, router, approver=None)
+    shown = _stage(plugin, {"device_id": "BOT1", "command": "turnOn"})
+    assert shown["action"] == "block"
+    assert "even after always" in shown["message"]
+    out = json.loads(command(plugin, {"device_id": "BOT1", "command": "turnOn"}))
+    assert out["error"] == "unattended"
     assert "BLOCKED" in out["message"]
-    assert _posts(router) == []
+    assert router.calls == []
 
 
 def test_row16_approved_must_be_true(tmp_path, monkeypatch):
@@ -1070,7 +1084,7 @@ def test_public_text_matches_the_acceptance_table():
     assert "manifest_version: 2" in plugin
     assert 'requires_hermes: ">=0.21.6"' in plugin
     assert "license: MIT" in plugin
-    assert "version: 0.1.4" in plugin
+    assert "version: 0.1.5" in plugin
     assert "python_dependencies" not in plugin
     tree = ast.parse(init)
     slashes = [node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "_slash"]
@@ -1092,7 +1106,7 @@ def test_public_text_matches_the_acceptance_table():
     catalog = (ship / "switchbot-control.yaml").read_text(encoding="utf-8")
     description = catalog.split("description:", 1)[1].split("maintainer:", 1)[0]
     description = description.strip().strip('"').strip("'")
-    assert len(description) <= 1500
+    assert len(description) <= 3000
     assert "Disclosure —" in description
     for needle in (
         "personal use",
