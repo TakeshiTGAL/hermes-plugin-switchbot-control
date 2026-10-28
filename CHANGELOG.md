@@ -2,7 +2,7 @@
 
 ## 0.1.6
 
-The watch cron prompt tells a quiet tick to reply with `[SILENT]`. Unschedule, when no job is left, says that no cron job was found. After uninstall, `hermes switchbot-control unschedule` is gone with the plugin, and the watch cron stays until `hermes cron remove`.
+The watch cron prompt tells a quiet tick to reply with `[SILENT]`. Unschedule, when no job is left, says that no cron job was found. After uninstall, `hermes switchbot-control unschedule` is gone with the plugin, and the watch cron stays until `hermes cron remove`. A watch job uses the profile cron toolsets, because hermes cron create has no per-job toolset flag. switchbot_command stays hidden on that turn and cannot send a command, even after always.
 
 ## 0.1.5
 
