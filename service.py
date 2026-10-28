@@ -1333,7 +1333,8 @@ def schedule(deps: Deps, when: str = DEFAULT_SCHEDULE, deliver: str = "") -> str
             "If a run is still going, Hermes skips the next slot, so a slow watch is not 288 turns. "
             "Hermes skips the agent with no_agent=True, which requires a script, when a script returns wakeAgent=false, or when monitor_script or monitor_url output is unchanged. This plugin passes none of those. "
             "Removing this plugin does not remove the job. "
-            f"Remove it with hermes switchbot-control unschedule or {hermes_cron('remove')}. "
+            "While this plugin is installed, remove it with hermes switchbot-control unschedule. "
+            f"After uninstall that command is gone, so remove it with {hermes_cron('remove')}. "
             f"{hermes_cron('list')} only shows the job. {hermes_cron('status')} shows one job. "
             + (
                 " bot-chat delivery starts one model turn, and the agent can act on that text."
