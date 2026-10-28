@@ -187,6 +187,52 @@ def test_script_stdout_is_empty_or_the_watch_text(tmp_path):
     assert missing.stdout == ""
 
 
+def test_default_home_schedule_lists_a_no_agent_job_and_unschedule_removes_it(tmp_path, monkeypatch):
+    user = tmp_path / "user"
+    home = user / ".hermes"
+    data = home / "plugin-data" / "switchbot-control"
+    data.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    hermes = Path(sys.executable).parent / "hermes"
+    if not hermes.is_file():
+        pytest.skip("hermes is not next to this interpreter")
+    monkeypatch.setenv("HERMES_CRON_BIN", str(hermes))
+    plugin = deps(data)
+    out = json.loads(service.schedule(plugin, "*/5 * * * *", "local"))
+    assert out["ok"] is True, out
+    script = home / "scripts" / service.SCRIPT_NAME
+    assert script.is_file()
+    env = os.environ.copy()
+    listed = subprocess.run(
+        [str(hermes), "cron", "list"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    assert listed.returncode == 0, listed.stderr
+    shown = listed.stdout + listed.stderr
+    assert "switchbot-control" in shown
+    assert "no-agent" in shown
+    gone = json.loads(service.unschedule(plugin))
+    assert gone["ok"] is True, gone
+    assert not script.exists()
+    after = subprocess.run(
+        [str(hermes), "cron", "list"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    assert after.returncode == 0, after.stderr
+    quiet = after.stdout + after.stderr
+    assert "switchbot-control" not in quiet
+    assert "No scheduled jobs" in quiet
+
+
 def test_failed_cron_keeps_stderr_and_unschedule_removes_the_script(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()

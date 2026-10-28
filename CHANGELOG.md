@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+schedule writes `HERMES_HOME/scripts/switchbot-control-watch.py` and creates the job with `hermes cron create --no-agent --script` when `HERMES_HOME` is `HOME/.hermes`, the same as when `HERMES_HOME` points somewhere else. unschedule removes that job and that script in both places.
+
 ## 0.2.1
 
 Cron failures pass `ApiError` `next_step` as a keyword and keep the cron command's stderr. unschedule still removes the watch script when that command fails, and the message says the job was not removed. The watch script keeps `SWITCHBOT_TOKEN`, `SWITCHBOT_SECRET`, and `SWITCHBOT_API_BASE`, and drops every other profile `.env` key from the process and from the secret scope before it reads the token. A job made by 0.1.x keeps its model turn until the next schedule. On that turn, pre_tool_call allows `switchbot_devices`, `switchbot_watch`, `tool_search`, `tool_describe`, and `tool_call`, and blocks every other tool. A saved job id is included. Another cron job and a chat stay unchanged. `switchbot_command` on a cron turn is still refused before a request, even after always.

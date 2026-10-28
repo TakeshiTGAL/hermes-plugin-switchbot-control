@@ -1,5 +1,5 @@
 name: switchbot-control
-version: 0.2.1
+version: 0.2.2
 manifest_version: 2
 requires_hermes: ">=0.21.6"
 description: >-
@@ -10,7 +10,9 @@ description: >-
   device id, command, and parameter. A cron job, hermes -q, and a webhook refuse
   the command even after always. Each watch run costs 0 tokens. The unmanned
   run holds no tools. schedule writes a script under HERMES_HOME/scripts and
-  creates the job with hermes cron create --no-agent --script. Empty stdout
+  creates the job with hermes cron create --no-agent --script. This is the
+  same when HERMES_HOME is HOME/.hermes and when HERMES_HOME points somewhere
+  else. unschedule removes that job and that script in both places. Empty stdout
   sends nothing. hermes cron create has no per-job tool list, which does not
   matter here because the unmanned run holds no tools. A job made by 0.1.x
   keeps its model turn until the next schedule. On that turn, pre_tool_call

@@ -927,13 +927,11 @@ def _hook_cron():
 
 
 def _saved_watch_job_id_from_home() -> str:
-    """Job id schedule stored. The person's ~/.hermes is not opened."""
+    """Job id schedule stored under this profile's plugin-data directory."""
     home = os.environ.get("HERMES_HOME", "").strip()
     if not home:
         return ""
     path = Path(home)
-    if _user_hermes_home(path):
-        return ""
     file = path / "plugin-data" / "switchbot-control" / "cron_job.json"
     try:
         raw = json.loads(file.read_text(encoding="utf-8"))
@@ -1311,30 +1309,17 @@ def _profile_settings() -> dict:
     return legacy if isinstance(legacy, dict) else {}
 
 
-def _user_hermes_home(home: Path) -> bool:
-    """The person's own Hermes directory is never a place this plugin writes."""
-    try:
-        return home.resolve() == (Path.home() / ".hermes").resolve()
-    except OSError:
-        return False
-
-
 def watch_script_path() -> Path | None:
     home = os.environ.get("HERMES_HOME", "").strip()
     if not home:
         return None
-    path = Path(home)
-    if _user_hermes_home(path):
-        return None
-    return path / "scripts" / SCRIPT_NAME
+    return Path(home) / "scripts" / SCRIPT_NAME
 
 
 def write_watch_script() -> str | None:
     """Write the relative script Hermes cron will run. None means it is in place."""
     path = watch_script_path()
     if path is None:
-        if os.environ.get("HERMES_HOME", "").strip():
-            return "HERMES_HOME is the user Hermes directory, so the watch script was not written."
         return "HERMES_HOME is unset, so the watch script was not written."
     payload = WATCH_SCRIPT.encode("utf-8")
     fd = None
@@ -1365,13 +1350,8 @@ def write_watch_script() -> str | None:
 
 def remove_watch_script() -> str | None:
     """Delete the watch script. None means it is gone, including when it was already absent."""
-    home = os.environ.get("HERMES_HOME", "").strip()
-    if not home:
-        return None
     path = watch_script_path()
-    if path is None:
-        return "HERMES_HOME is the user Hermes directory, so the watch script was not removed."
-    if not path.is_file():
+    if path is None or not path.is_file():
         return None
     try:
         path.unlink()
@@ -1425,12 +1405,6 @@ def _cron(deps: Deps):
             "no_cron",
             "HERMES_HOME is unset, so hermes cron was not started.",
             next_step="Set HERMES_HOME to an empty profile and run hermes switchbot-control schedule again. No SwitchBot call was made.",
-        )
-    if _user_hermes_home(Path(home)):
-        raise ApiError(
-            "no_cron",
-            "HERMES_HOME is the user Hermes directory, so hermes cron was not started.",
-            next_step="No SwitchBot call was made.",
         )
     try:
         if __package__:
