@@ -299,10 +299,12 @@ def test_schedule_refuses_a_fast_cron_and_keeps_state_on_unschedule(tmp_path):
     assert fast["ok"] is False
     slow = json.loads(schedule(deps(tmp_path, cron_module=Jobs()), "*/5 * * * *", "local"))
     assert slow["ok"] is True
+    assert json.loads((tmp_path / "cron_job.json").read_text(encoding="utf-8")) == {"job_id": "job1"}
     (tmp_path / "usage.json").write_text("{}", encoding="utf-8")
     gone = json.loads(unschedule(deps(tmp_path, cron_module=Jobs())))
     assert gone["ok"] is True
     assert (tmp_path / "usage.json").exists()
+    assert not (tmp_path / "cron_job.json").exists()
 
 
 def test_safety_words_and_parameter_rules():

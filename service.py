@@ -77,6 +77,11 @@ TOOLSET = "switchbot_control"
 # The sender is its own toolset, so a surface can keep the reads and drop the command.
 COMMAND_TOOLSET = "switchbot_control_command"
 JOB_NAME = "switchbot-control"
+WATCH_TOOLS = frozenset({"switchbot_devices", "switchbot_watch"})
+WATCH_ONLY = (
+    "BLOCKED: this cron run is the switchbot-control job. "
+    "Only switchbot_devices and switchbot_watch may run. Other tools are blocked before they run."
+)
 DEFAULT_SCHEDULE = "*/5 * * * *"
 CRON_PROMPT = (
     "Call the switchbot_watch tool with no arguments. "
@@ -868,11 +873,64 @@ def cron_mark() -> str:
     return "cron"
 
 
+def _current_cron():
+    """Public cron mark, or None when it is missing or cannot be read. Import failure is not cron."""
+    try:
+        from cron.execution_identity import current_cron_execution
+    except Exception:
+        return None
+    try:
+        return current_cron_execution()
+    except Exception:
+        return None
+
+
+def saved_job_id() -> str:
+    """Job id written at schedule. A missing file is not a match."""
+    try:
+        raw = json.loads((plugin_data_dir() / "cron_job.json").read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    job_id = raw.get("job_id")
+    if not isinstance(job_id, str):
+        return ""
+    text = job_id.strip()
+    if not text or text.startswith("-") or any(ch.isspace() for ch in text):
+        return ""
+    return text
+
+
+def our_watch_cron() -> bool:
+    """True only for the watch this plugin schedules.
+
+    The public mark is ``cron.execution_identity.current_cron_execution``.
+    A match is the job name ``switchbot-control``, or the job id saved at schedule.
+    A chat has no mark. Another cron job has a different name and a different id.
+    """
+    current = _current_cron()
+    if current is None:
+        return False
+    if getattr(current, "job_name", None) == JOB_NAME:
+        return True
+    running = getattr(current, "job_id", None)
+    if not isinstance(running, str) or not running.strip():
+        return False
+    saved = saved_job_id()
+    return bool(saved) and running.strip() == saved
+
+
 def on_pre_tool_call(tool_name: str = "", args: dict | None = None, **kwargs: Any):
     """Approve one command after the same preview the handler will check. Reads stay silent.
 
     A list GET may run so the line can name the device. The command POST does not.
+    On this plugin's watch cron, every tool except switchbot_devices and switchbot_watch is blocked.
+    switchbot_command still falls through to the unattended refusal below.
+    Any other cron job, and any chat, keeps the previous return for that tool.
     """
+    if our_watch_cron() and tool_name not in WATCH_TOOLS and tool_name != "switchbot_command":
+        return {"action": "block", "message": WATCH_ONLY}
     if tool_name != "switchbot_command":
         return None
     clear_stash((str(kwargs.get("session_id") or ""), str(kwargs.get("task_id") or "")))
@@ -1247,6 +1305,34 @@ def canonical_deliver(value: str) -> str | None:
     return ",".join(kept)
 
 
+def _remember_job_id(deps: Deps, job_id: Any) -> None:
+    """Store the id hermes cron create printed. A failed write leaves the name match in place."""
+    if deps.data_dir is None or not isinstance(job_id, str):
+        return
+    text = job_id.strip()
+    if not text or text.startswith("-") or any(ch.isspace() for ch in text):
+        return
+    path = deps.data_dir / "cron_job.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name("cron_job.json.tmp")
+        tmp.write_text(json.dumps({"job_id": text}), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        return
+
+
+def _forget_job_id(deps: Deps) -> None:
+    if deps.data_dir is None:
+        return
+    try:
+        (deps.data_dir / "cron_job.json").unlink()
+    except FileNotFoundError:
+        return
+    except Exception:
+        return
+
+
 def schedule(deps: Deps, when: str = DEFAULT_SCHEDULE, deliver: str = "") -> str:
     if os.environ.get("HERMES_PLUGIN_HOST_PROCESS") == "1":
         return fail(
@@ -1296,6 +1382,7 @@ def schedule(deps: Deps, when: str = DEFAULT_SCHEDULE, deliver: str = "") -> str
             prompt=CRON_PROMPT, schedule=when, name=JOB_NAME, deliver=deliver.strip(),
             enabled_toolsets=[TOOLSET],
         )
+        _remember_job_id(deps, created.get("id"))
         if old and old.get("id") and old.get("id") != created.get("id"):
             try:
                 jobs.remove_job(old["id"])
@@ -1328,6 +1415,7 @@ def schedule(deps: Deps, when: str = DEFAULT_SCHEDULE, deliver: str = "") -> str
             "The prompt tells the job to call switchbot_watch only. "
             "hermes cron create has no per-job toolset flag, so the job uses the profile's cron toolsets. "
             "switchbot_command is a separate toolset. A cron turn hides it and cannot send it, even after always. "
+            "On the switchbot-control cron job, pre_tool_call blocks every tool except switchbot_devices and switchbot_watch, while another cron job and a chat stay unchanged. "
             "Each slot that runs is at least one model turn, and a turn that calls a tool makes two or more model requests. "
             "The default every 5 minutes is 288 slots per day, and the prompt asks each one to call switchbot_watch, so 576 or more model requests a day. "
             "If a run is still going, Hermes skips the next slot, so a slow watch is not 288 turns. "
@@ -1353,6 +1441,7 @@ def unschedule(deps: Deps) -> str:
         if not old:
             return dumps({"ok": True, "moved": False, "message": "switchbot-control is not scheduled. No cron job was found. usage.json, watch.json, and watch_fail.json were left in place."})
         jobs.remove_job(old["id"])
+        _forget_job_id(deps)
     except ApiError as exc:
         return _shown(deps, fail(exc.code, exc.message, exc.next_step))
     except Exception as exc:

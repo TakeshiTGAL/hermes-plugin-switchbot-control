@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import safety
-from service import bind_deps_getter, command, on_pre_tool_call
+from service import bind_cron_reader, bind_deps_getter, command, on_pre_tool_call
 from test_plugin import COMMAND_OK, Router, deps
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -492,3 +492,82 @@ def test_yolo_and_approvals_off_send_in_chat_and_not_on_cron(hermes, tmp_path, m
         assert len(_posts(router)) == count * 2
     finally:
         set_approval_callback(None)
+
+
+def test_watch_cron_blocks_other_tools_and_leaves_other_jobs_alone(hermes, monkeypatch):
+    """Real enter_cron_execution. Our job blocks other tools. Another job and a chat do not."""
+    import service
+    from cron.execution_identity import current_cron_execution, enter_cron_execution, exit_cron_execution
+
+    previous = service._cron_reader
+    bind_cron_reader(current_cron_execution)
+    monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+    monkeypatch.delenv("HERMES_PLUGIN_HOST_PROCESS", raising=False)
+
+    def _enter(job_id: str, name: str):
+        return enter_cron_execution(
+            {"id": job_id, "name": name},
+            "exec-" + job_id,
+            {"source": "builtin"},
+        )
+
+    try:
+        token = _enter("watch-job", "switchbot-control")
+        try:
+            terminal, _modified = hermes._dispatch_pre_tool_call_hooks(
+                "terminal", {"command": "id"}, session_id="s1", task_id="t1",
+            )
+            write_file, _modified = hermes._dispatch_pre_tool_call_hooks(
+                "write_file", {"path": "x"}, session_id="s1", task_id="t1",
+            )
+            devices = hermes._get_pre_tool_call_directive_details("switchbot_devices", {})
+            watch = hermes._get_pre_tool_call_directive_details("switchbot_watch", {})
+            command, _modified = hermes._dispatch_pre_tool_call_hooks(
+                "switchbot_command", {"device_id": "BOT1", "command": "unlock"},
+                session_id="s1", task_id="t1",
+            )
+        finally:
+            exit_cron_execution(token)
+        assert terminal and "switchbot_watch" in terminal
+        assert write_file and "BLOCKED" in write_file
+        assert devices.action is None
+        assert watch.action is None
+        assert command and "even after always" in command
+
+        other = _enter("note-job", "daily-note")
+        try:
+            left, _modified = hermes._dispatch_pre_tool_call_hooks(
+                "terminal", {"command": "id"}, session_id="s1", task_id="t1",
+            )
+            still = hermes._get_pre_tool_call_directive_details("switchbot_devices", {})
+            other_command, _modified = hermes._dispatch_pre_tool_call_hooks(
+                "switchbot_command", {"device_id": "BOT1", "command": "unlock"},
+                session_id="s1", task_id="t1",
+            )
+        finally:
+            exit_cron_execution(other)
+        assert left is None
+        assert still.action is None
+        assert other_command and "even after always" in other_command
+
+        home = Path(os.environ["HERMES_HOME"])
+        folder = home / "plugin-data" / "switchbot-control"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "cron_job.json").write_text(json.dumps({"job_id": "saved-job"}), encoding="utf-8")
+        renamed = _enter("saved-job", "renamed-by-hand")
+        try:
+            held, _modified = hermes._dispatch_pre_tool_call_hooks(
+                "terminal", {"command": "id"}, session_id="s1", task_id="t1",
+            )
+            kept = hermes._get_pre_tool_call_directive_details("switchbot_watch", {})
+        finally:
+            exit_cron_execution(renamed)
+        assert held and "switchbot_devices" in held
+        assert kept.action is None
+
+        chat, _modified = hermes._dispatch_pre_tool_call_hooks(
+            "terminal", {"command": "id"}, session_id="s1", task_id="t1",
+        )
+        assert chat is None
+    finally:
+        bind_cron_reader(previous)

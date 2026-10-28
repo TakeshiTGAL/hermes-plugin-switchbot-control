@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.7
+
+On the switchbot-control cron job, pre_tool_call blocks every tool except switchbot_devices and switchbot_watch. Another cron job and a chat stay unchanged. switchbot_command on any cron turn is still refused before a request, even after always. Schedule saves the job id from hermes cron create under the profile plugin-data directory, so a renamed job with that id is still that watch. hermes cron create still has no per-job toolset flag, so the job uses the profile cron toolsets.
+
 ## 0.1.6
 
 The watch cron prompt tells a quiet tick to reply with `[SILENT]`. Unschedule, when no job is left, says that no cron job was found. After uninstall, `hermes switchbot-control unschedule` is gone with the plugin, and the watch cron stays until `hermes cron remove`. A watch job uses the profile cron toolsets, because hermes cron create has no per-job toolset flag. switchbot_command stays hidden on that turn and cannot send a command, even after always.
