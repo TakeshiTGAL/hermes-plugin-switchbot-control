@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0
+
+Each watch run costs 0 tokens. The unmanned run holds no tools. schedule writes `HERMES_HOME/scripts/switchbot-control-watch.py` and creates the job with `hermes cron create --no-agent --script`. An existing model job is switched with `hermes cron edit --script --no-agent`. Empty stdout sends nothing. unschedule removes the job and the script. The watch cron no longer narrows tools in `pre_tool_call`. `switchbot_command` on a cron turn, `hermes -q`, and a webhook is still refused before a request, even after always. Lock and door commands still ask every time. The script reads `SWITCHBOT_TOKEN` and `SWITCHBOT_SECRET` only after it binds the profile secret scope. It does not print those values. A loopback `SWITCHBOT_API_BASE` is read with `get_secret` on each request. Any other value is ignored.
+
 ## 0.1.8
 
 On the switchbot-control cron job, pre_tool_call allows switchbot_devices, switchbot_watch, tool_search, tool_describe, and tool_call, and blocks every other tool. Another cron job and a chat stay unchanged. switchbot_command on any cron turn is still refused before a request, even after always. The cron prompt tells the model to call switchbot_watch, and to find it with tool_search and call it through tool_call when it is not in the tool list. It does not contain [SILENT] or "Do not search". switchbot_watch notices meters, contact sensors, and plugs.

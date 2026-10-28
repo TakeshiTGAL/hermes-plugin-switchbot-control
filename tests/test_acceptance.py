@@ -550,7 +550,7 @@ def test_row16_a_renamed_helper_sends_nothing(module_name, attr, tmp_path):
                 sys.modules[key] = value
 
 
-def test_row17_host_schedule_creates_no_job(tmp_path, monkeypatch):
+def test_row17_host_process_can_schedule_the_script_and_still_refuses_a_command(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_PLUGIN_HOST_PROCESS", "1")
     created = []
 
@@ -563,8 +563,9 @@ def test_row17_host_schedule_creates_no_job(tmp_path, monkeypatch):
             return {"id": "job1"}
 
     out = json.loads(schedule(deps(tmp_path, cron_module=Jobs()), "*/5 * * * *", "local"))
-    assert out["error"] == "plugin_host"
-    assert created == []
+    assert out["ok"] is True
+    assert created[0]["no_agent"] is True
+    assert created[0]["script"] == "switchbot-control-watch.py"
     command_out = json.loads(command(deps(tmp_path, Router()), {"device_id": "BOT1", "command": "press"}))
     assert command_out["error"] == "host_isolation"
     assert "can still report" not in command_out["next_step"]
@@ -785,13 +786,15 @@ def test_row22_and_23_schedule_words_and_the_speed_floor(tmp_path, monkeypatch):
     assert "switchbot_watch" in text
     assert "switchbot_command" in text
     assert "cannot send" in text
-    assert "576 or more" in text
+    assert "0 tokens" in text
+    assert "576 or more" not in text
     assert "can only call" not in text
     assert "hermes switchbot-control unschedule" in text
     assert "no_agent=True" in text
     assert "wakeAgent=false" in text
-    assert created[0]["prompt"].count("switchbot_watch") >= 1
-    assert "switchbot_command" in created[0]["prompt"]
+    assert created[0]["no_agent"] is True
+    assert created[0]["script"] == "switchbot-control-watch.py"
+    assert "prompt" not in created[0]
 
 
 def test_row26_hub2_is_not_a_meter(tmp_path):
@@ -1052,7 +1055,7 @@ def test_public_text_matches_the_acceptance_table():
         "approvals.timeout",
         "in_process",
         "asyncio.to_thread",
-        "576 or more",
+        "0 tokens",
         "288",
         "about 420 seconds",
         "about 340 seconds",
@@ -1084,7 +1087,7 @@ def test_public_text_matches_the_acceptance_table():
     assert "manifest_version: 2" in plugin
     assert 'requires_hermes: ">=0.21.6"' in plugin
     assert "license: MIT" in plugin
-    assert "version: 0.1.8" in plugin
+    assert "version: 0.2.0" in plugin
     assert "python_dependencies" not in plugin
     tree = ast.parse(init)
     slashes = [node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "_slash"]
@@ -1125,7 +1128,7 @@ def test_public_text_matches_the_acceptance_table():
         "PAUSE state",
         "enableCloudService",
         "another company's page",
-        "576 or more",
+        "0 tokens",
         "asyncio.to_thread",
         "GATEWAY_ALLOW_ALL_USERS",
     ):

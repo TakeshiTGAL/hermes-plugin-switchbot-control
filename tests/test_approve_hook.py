@@ -494,8 +494,8 @@ def test_yolo_and_approvals_off_send_in_chat_and_not_on_cron(hermes, tmp_path, m
         set_approval_callback(None)
 
 
-def test_watch_cron_blocks_other_tools_and_leaves_other_jobs_alone(hermes, monkeypatch):
-    """Real enter_cron_execution. Our job blocks other tools. Another job and a chat do not."""
+def test_watch_cron_does_not_narrow_tools_and_still_blocks_the_command(hermes, monkeypatch):
+    """The script watch does not narrow tools. A cron turn still cannot send a command."""
     import service
     from cron.execution_identity import current_cron_execution, enter_cron_execution, exit_cron_execution
 
@@ -528,8 +528,8 @@ def test_watch_cron_blocks_other_tools_and_leaves_other_jobs_alone(hermes, monke
             )
         finally:
             exit_cron_execution(token)
-        assert terminal and "switchbot_watch" in terminal
-        assert write_file and "BLOCKED" in write_file
+        assert terminal is None
+        assert write_file is None
         assert devices.action is None
         assert watch.action is None
         assert command and "even after always" in command
@@ -562,7 +562,7 @@ def test_watch_cron_blocks_other_tools_and_leaves_other_jobs_alone(hermes, monke
             kept = hermes._get_pre_tool_call_directive_details("switchbot_watch", {})
         finally:
             exit_cron_execution(renamed)
-        assert held and "switchbot_devices" in held
+        assert held is None
         assert kept.action is None
 
         chat, _modified = hermes._dispatch_pre_tool_call_hooks(
@@ -613,7 +613,7 @@ def test_watch_cron_lets_the_bridge_through_and_blocks_the_inner_tool(hermes, mo
             watch = hermes._get_pre_tool_call_directive_details("switchbot_watch", {})
         finally:
             exit_cron_execution(token)
-        assert terminal and "BLOCKED" in terminal and "switchbot_watch" in terminal
+        assert terminal is None
         assert watch.action is None
 
         other = _enter("note-job", "daily-note")
@@ -675,9 +675,9 @@ def test_watch_cron_lets_the_bridge_through_and_blocks_the_inner_tool(hermes, mo
             registry.deregister("other_plugin_tool")
         assert "terminal" not in called
         assert "directly-listed" in str(terminal_result)
-        assert "other_plugin_tool" not in called
-        assert "BLOCKED" in str(other_result)
-        assert called == ["switchbot_watch"]
+        assert "other_plugin_tool" in called
+        assert "BLOCKED" not in str(other_result)
+        assert called == ["other_plugin_tool", "switchbot_watch"]
         assert "switchbot_watch" in str(own_result)
     finally:
         bind_cron_reader(saved_reader)

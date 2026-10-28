@@ -286,11 +286,10 @@ def test_schedule_refuses_a_fast_cron_and_keeps_state_on_unschedule(tmp_path):
 
         def create_job(self, **kwargs):
             made["job"] = {"id": "job1", "name": kwargs["name"], "schedule_display": kwargs["schedule"]}
-            assert "switchbot_watch" in kwargs["prompt"]
-            assert "If it is not in your tool list, find it with tool_search and call it through tool_call." in kwargs["prompt"]
-            assert "Do not search" not in kwargs["prompt"]
-            assert "[SILENT]" not in kwargs["prompt"]
-            assert kwargs.get("enabled_toolsets") == ["switchbot_control"]
+            assert kwargs.get("no_agent") is True
+            assert kwargs.get("script") == "switchbot-control-watch.py"
+            assert "prompt" not in kwargs
+            assert "[SILENT]" not in json.dumps(kwargs)
             return made["job"]
 
         def remove_job(self, job_id):
@@ -1405,15 +1404,21 @@ def test_public_cron_cli_parses_create_list_and_remove(tmp_path, monkeypatch):
 
     cron = PublicCron("home")
     created = cron.create_job(
-        prompt="Call switchbot_watch",
         schedule="*/5 * * * *",
         name="switchbot-control",
         deliver="local",
+        script="switchbot-control-watch.py",
+        no_agent=True,
         enabled_toolsets=["switchbot_control"],
     )
     recorded = argv.read_text(encoding="utf-8")
     assert created["id"] == "job42"
+    assert created["no_agent"] is True
     assert "--name" in recorded
+    assert "--no-agent" in recorded
+    assert "--script" in recorded
+    assert "switchbot-control-watch.py" in recorded
+    assert "Call switchbot_watch" not in recorded
     assert "enabled_toolsets" not in recorded
     assert recorded.splitlines()[:2] == ["-p", "home"]
     listed = cron.list_jobs(include_disabled=True)

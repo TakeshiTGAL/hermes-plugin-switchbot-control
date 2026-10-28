@@ -219,7 +219,7 @@ def register(ctx) -> None:
         subs.add_parser("watch", help="Compare meters, contacts, and plugs. Does not send a command.")
         scheduled = subs.add_parser(
             "schedule",
-            help="Create a cron job with hermes cron create. Its prompt calls switchbot_watch, or finds it with tool_search and calls it through tool_call. A cron turn cannot send a command, even after always.",
+            help="Create a no-agent cron job. Each watch run costs 0 tokens and holds no tools. A cron turn cannot send a command, even after always.",
         )
         scheduled.add_argument("--deliver", default="", help="telegram, discord, slack, local, or platform:chat_id. Required.")
         scheduled.add_argument("--schedule", default=DEFAULT_SCHEDULE, help="No faster than the daily cap allows.")

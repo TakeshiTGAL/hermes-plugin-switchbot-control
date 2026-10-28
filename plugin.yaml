@@ -1,5 +1,5 @@
 name: switchbot-control
-version: 0.1.8
+version: 0.2.0
 manifest_version: 2
 requires_hermes: ">=0.21.6"
 description: >-
@@ -7,15 +7,13 @@ description: >-
   reads a device status, and sends only a fixed list of commands after
   one pre_tool_call approve line. Hermes shows it. In an interactive chat,
   yolo and approvals off skip the prompt, and always covers only the same
-  device id, command, and parameter. cron, hermes -q, and webhook refuse
-  the command even after always. hermes cron create has no per-job toolset
-  flag, so the job uses the profile cron toolsets. switchbot_command is a
+  device id, command, and parameter.   cron, hermes -q, and webhook refuse
+  the command even after always. Each watch run costs 0 tokens. The unmanned
+  run holds no tools. schedule writes a script under HERMES_HOME/scripts and
+  creates the job with hermes cron create --no-agent --script. Empty stdout
+  sends nothing. hermes cron create has no per-job tool list, which does not
+  matter here because the unmanned run holds no tools. switchbot_command is a
   separate toolset. A cron turn hides it and refuses it, even after always.
-  On the switchbot-control cron job, pre_tool_call allows switchbot_devices,
-  switchbot_watch, tool_search, tool_describe, and tool_call, and blocks every
-  other tool, while another cron job and a chat stay unchanged. The prompt
-  tells the model to call switchbot_watch, and to find it with tool_search and
-  call it through tool_call when it is not in the tool list.
   Lock, unlock, deadbolt, and lock, keypad,
   garage, or door device types stay off unless safety_devices is enabled,
   and then each of those commands asks again. A cron watch reports

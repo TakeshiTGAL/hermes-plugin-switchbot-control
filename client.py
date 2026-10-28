@@ -24,10 +24,12 @@ import json
 import time
 import uuid
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Mapping
 
 HOST = "https://" + "api.switch-bot.com"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 TIMEOUT_SECONDS = 20.0
 MAX_BYTES = 1_000_000
 MAY_HAVE_MOVED = "The command may have reached the device and moved it."
@@ -53,6 +55,45 @@ def sign(token: str, secret: str, timestamp_ms: int, nonce: str) -> str:
     material = f"{token}{timestamp_ms}{nonce}".encode()
     digest = hmac.new(secret.encode(), material, hashlib.sha256).digest()
     return base64.b64encode(digest).decode()
+
+
+def request_base(raw: str | None = None) -> str:
+    """Official host, or a loopback origin from ``SWITCHBOT_API_BASE``.
+
+    Any other value is ignored. The token is not sent to a non-loopback override.
+    The value is read with ``get_secret`` on each call when the caller does not pass one.
+    """
+    if raw is None:
+        raw = _base_from_scope()
+    return _loopback_origin(raw) or HOST
+
+
+def _base_from_scope() -> str:
+    try:
+        from agent.secret_scope import get_secret
+    except ImportError:
+        return ""
+    value = get_secret("SWITCHBOT_API_BASE", "")
+    return "" if value is None else str(value)
+
+
+def _loopback_origin(raw: str) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    parts = urllib.parse.urlsplit(text)
+    if parts.scheme not in {"http", "https"}:
+        return None
+    if parts.username or parts.password or parts.query or parts.fragment:
+        return None
+    if parts.path not in {"", "/"}:
+        return None
+    host = (parts.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        return None
+    port = f":{parts.port}" if parts.port else ""
+    shown = "[::1]" if host == "::1" else host
+    return f"{parts.scheme}://{shown}{port}"
 
 
 def redact(text: str, token: str, secret: str) -> str:
@@ -128,7 +169,7 @@ class SwitchBot:
         }
         raw_body = None if body is None else json.dumps(body).encode()
         try:
-            status, _hdrs, payload = self.transport(method, HOST + path, headers, raw_body, TIMEOUT_SECONDS, MAX_BYTES)
+            status, _hdrs, payload = self.transport(method, request_base() + path, headers, raw_body, TIMEOUT_SECONDS, MAX_BYTES)
         except Exception as exc:
             raise ApiError(
                 "network",

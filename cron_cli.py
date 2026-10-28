@@ -89,15 +89,24 @@ class PublicCron:
     def create_job(
         self,
         *,
-        prompt: str,
+        prompt: str = "",
         schedule: str,
         name: str,
         deliver: str,
+        script: str | None = None,
+        no_agent: bool = False,
         enabled_toolsets: list[str] | None = None,
     ) -> dict:
         # enabled_toolsets is accepted so callers share one signature. The CLI cannot set it.
         del enabled_toolsets
-        text = self._run("cron", "create", schedule, prompt, "--name", name, "--deliver", deliver)
+        if no_agent:
+            script_name = _script_name(script)
+            text = self._run(
+                "cron", "create", schedule, "--name", name, "--deliver", deliver,
+                "--no-agent", "--script", script_name,
+            )
+        else:
+            text = self._run("cron", "create", schedule, prompt, "--name", name, "--deliver", deliver)
         found = _CREATED.search(text)
         if not found:
             raise ApiError(
@@ -107,14 +116,64 @@ class PublicCron:
             )
         job_id = _safe_job_id(found.group(1))
         shown = next((job for job in _parse_list(text) if job.get("id") == job_id), {})
-        return {
+        created = {
             "id": job_id,
             "name": name,
             "schedule_display": shown.get("schedule_display") or schedule,
         }
+        if no_agent:
+            created["script"] = _script_name(script)
+            created["no_agent"] = True
+        return created
+
+    def edit_job(
+        self,
+        job_id: str,
+        *,
+        schedule: str,
+        deliver: str,
+        script: str,
+        no_agent: bool = False,
+    ) -> dict:
+        """Switch one job with ``hermes cron edit``. The script name is relative."""
+        script_name = _script_name(script)
+        parts = [
+            "cron", "edit", _safe_job_id(job_id),
+            "--schedule", schedule, "--deliver", deliver, "--script", script_name,
+        ]
+        if no_agent:
+            parts.append("--no-agent")
+        self._run(*parts)
+        edited = {
+            "id": _safe_job_id(job_id),
+            "schedule_display": schedule,
+            "deliver": deliver,
+            "script": script_name,
+        }
+        if no_agent:
+            edited["no_agent"] = True
+        return edited
 
     def remove_job(self, job_id: str) -> None:
         self._run("cron", "remove", _safe_job_id(job_id))
+
+
+def _script_name(value: str | None) -> str:
+    text = str(value or "").strip()
+    if (
+        not text
+        or text.startswith("-")
+        or text.startswith(".")
+        or "/" in text
+        or "\\" in text
+        or any(ch.isspace() for ch in text)
+    ):
+        raise ApiError(
+            "no_cron",
+            "The watch script name was not a file name under HERMES_HOME/scripts, so hermes cron was not started.",
+            "No SwitchBot call was made.",
+        )
+    return text
 
 
 def _safe_job_id(value: str) -> str:
