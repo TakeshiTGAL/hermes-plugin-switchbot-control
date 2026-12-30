@@ -17,6 +17,17 @@ ROOT = Path(__file__).resolve().parents[1]
 HERMES_SRC = Path(os.environ.get("HERMES_SRC") or ROOT.parent / "hermes-agent-ref")
 
 
+def _patch_execute_tool(monkeypatch, replacement) -> None:
+    import model_tools
+
+    fn = model_tools.handle_function_call
+    if "_execute_tool" not in fn.__globals__:
+        raise AssertionError(
+            "handle_function_call has no global _execute_tool; a patch would not see the handler"
+        )
+    monkeypatch.setitem(fn.__globals__, "_execute_tool", replacement)
+
+
 def _list(name: str) -> dict:
     return {
         "statusCode": 100,
@@ -89,7 +100,7 @@ def _assert_blocked_skips_handler(monkeypatch, tool_name, args):
     import model_tools
 
     called = []
-    monkeypatch.setattr(model_tools, "_execute_tool", lambda *_a, **_k: called.append("handler") or "{}")
+    _patch_execute_tool(monkeypatch, lambda *_a, **_k: called.append("handler") or "{}")
     blocked = model_tools.handle_function_call(tool_name, args, session_id="s1", task_id="t1")
     assert called == []
     assert "BLOCKED" in str(blocked)
@@ -313,7 +324,7 @@ def _drive(monkeypatch, plugin):
             task_id=getattr(ids, "task_id", "") or "",
         )
 
-    monkeypatch.setattr(model_tools, "_execute_tool", execute)
+    _patch_execute_tool(monkeypatch, execute)
     return model_tools
 
 
@@ -447,14 +458,43 @@ def test_another_plugin_block_sends_nothing(hermes, tmp_path, monkeypatch):
 
 
 def test_yolo_and_approvals_off_send_in_chat_and_not_on_cron(hermes, tmp_path, monkeypatch):
+    import inspect
+
+    from gateway.session_context import reset_session_vars, set_session_vars
     from tools.approval import enable_session_yolo, get_current_session_key
     from tools.terminal_tool import set_approval_callback
+
+    import service
+
+    for key in (
+        "HERMES_CRON_SESSION",
+        "HERMES_SINGLE_QUERY_SESSION",
+        "HERMES_SESSION_PLATFORM",
+        "HERMES_PLUGIN_HOST_PROCESS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    assert service.cron_mark() != "cron"
+    try:
+        from cron.execution_identity import current_cron_execution
+
+        assert current_cron_execution() is None
+    except ImportError:
+        pass
+
+    def _bind_cron_session(active: bool) -> None:
+        if "cron_session" not in inspect.signature(set_session_vars).parameters:
+            if active:
+                monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+            else:
+                monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+        else:
+            set_session_vars(session_key="s1", session_id="s1", cron_session="1" if active else "")
 
     router = NamedRouter("Coffee")
     plugin = _plugin(tmp_path, router)
     model_tools = _drive(monkeypatch, plugin)
     monkeypatch.setenv("HERMES_INTERACTIVE", "1")
-    monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+    set_session_vars(session_key="s1", session_id="s1")
     # deny is the backstop so a missed bypass cannot wait on a prompt.
     set_approval_callback(lambda *_args, **_kwargs: "deny")
     enable_session_yolo(get_current_session_key())
@@ -466,7 +506,7 @@ def test_yolo_and_approvals_off_send_in_chat_and_not_on_cron(hermes, tmp_path, m
         assert "BLOCKED" not in str(sent)
         assert len(_posts(router)) >= 1
         count = len(_posts(router))
-        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+        _bind_cron_session(True)
         blocked = model_tools.handle_function_call(
             "switchbot_command", {"device_id": "BOT1", "command": "turnOn"},
             session_id="s1", task_id="t1",
@@ -474,7 +514,7 @@ def test_yolo_and_approvals_off_send_in_chat_and_not_on_cron(hermes, tmp_path, m
         assert "BLOCKED" in str(blocked)
         assert len(_posts(router)) == count
 
-        monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+        _bind_cron_session(False)
         (tmp_path / "config.yaml").write_text("approvals:\n  mode: off\n", encoding="utf-8")
         off = model_tools.handle_function_call(
             "switchbot_command", {"device_id": "BOT1", "command": "turnOff"},
@@ -483,7 +523,7 @@ def test_yolo_and_approvals_off_send_in_chat_and_not_on_cron(hermes, tmp_path, m
         assert "BLOCKED" not in str(off)
         # NamedRouter records a POST once itself and once in Router.__call__.
         assert len(_posts(router)) == count * 2
-        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+        _bind_cron_session(True)
         still = model_tools.handle_function_call(
             "switchbot_command", {"device_id": "BOT1", "command": "turnOff"},
             session_id="s1", task_id="t-off",
@@ -492,6 +532,7 @@ def test_yolo_and_approvals_off_send_in_chat_and_not_on_cron(hermes, tmp_path, m
         assert len(_posts(router)) == count * 2
     finally:
         set_approval_callback(None)
+        reset_session_vars()
 
 
 def test_watch_cron_does_not_narrow_tools_and_still_blocks_the_command(hermes, monkeypatch):

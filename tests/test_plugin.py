@@ -1446,11 +1446,13 @@ def test_cron_mark_blocks_when_the_process_env_is_empty(tmp_path, monkeypatch):
         assert router.calls == []
         service_mod.bind_cron_reader(lambda: None)
         platform = contextvars.ContextVar("HERMES_SESSION_PLATFORM")
-        token = platform.set("msgraph_webhook")
-        try:
-            shown = on_pre_tool_call("switchbot_command", {"device_id": "BOT1", "command": "turnOn"})
-        finally:
-            platform.reset(token)
+
+        def webhook_turn():
+            platform.set("msgraph_webhook")
+            return on_pre_tool_call("switchbot_command", {"device_id": "BOT1", "command": "turnOn"})
+
+        # An empty context: Hermes's own variable of this name can be left set by another test.
+        shown = contextvars.Context().run(webhook_turn)
         assert shown["action"] == "block"
         assert router.calls == []
     finally:
